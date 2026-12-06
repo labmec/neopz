@@ -12,7 +12,6 @@
 #include <stdio.h>
 #include "pzcmesh.h"
 #include "pzfunction.h"
-#include "TPZRenumbering.h"
 
 /**
  * This namespace concentrates general purpose auxiliary methods for computational meshes

@@ -1,46 +1,33 @@
-# @file neopz/External/CMakeLists.txt  -- CMake file for the External module
-
+# Renumbering has one public stateless class; kernels remain separate translation units.
 target_include_directories(pz PUBLIC
-                           $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-                           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/External>
-                           )
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/External>)
 
 set(public_headers
     TPZRenumbering.h
-    TPZCutHillMcKee.h
-    TPZSloanRenumbering.h
-    tpznodesetcompute.h
-    )
+    TPZGraphPartitioner.h
+    tpznodesetcompute.h)
+
 set(headers
-    TPZBoostGraph.h
-    TPZCutHillMcKee.h
-    TPZRenumbering.h
-    TPZSloanRenumbering.h
+    ${public_headers}
+    TPZRenumberingGraphInternal.h
     fblaswr.h
-    pzsloan.h
-    rcm.h
-    tpznodesetcompute.h
-    pzmetis.h
-    )
+    rcm.h)
 
 set(sources
-    TPZBoostGraph.cpp
-    TPZCutHillMcKee.cpp
     TPZRenumbering.cpp
-    TPZSloanRenumbering.cpp
-    pzsloan.cpp
+    TPZRenumberingCuthill.cpp
+    TPZRenumberingSloan.cpp
+    TPZRenumberingBoost.cpp
+    TPZRenumberingLegacySloan.cpp
+    TPZRenumberingMetis.cpp
     rcm.cpp
-    tpznodesetcompute.cpp
-    pzmetis.cpp
-    )
+    tpznodesetcompute.cpp)
 
 install(FILES ${public_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/External)
-
 target_sources(pz PRIVATE ${headers} ${sources})
-
 add_subdirectory(sloan)
 
-#for doxygen
 foreach(header ${public_headers})
     list(APPEND PZ_PUBLIC_HEADERS " ${CMAKE_CURRENT_SOURCE_DIR}/${header}")
 endforeach()

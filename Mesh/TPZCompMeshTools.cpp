@@ -23,30 +23,10 @@
 #include "TPZExactFunction.h"
 #include <algorithm>
 
-#include "pzsloan.h"
-#include "TPZSloanRenumbering.h"
-#include "TPZCutHillMcKee.h"
-
 #include "pzlog.h"
 
 #ifdef PZ_LOG
 static TPZLogger logger("pz.TPZCompMeshTools");
-#endif
-
-#ifdef USING_BOOST
-#include "TPZBoostGraph.h"
-/**
- * @brief To renumbering will use boost library.
- * @ingroup analysis
- */
-#define RENUMBER TPZSloanRenumbering()
-#else
-/**
- * @brief To renumbering will use sloan library.
- * @ingroup analysis
- */
-#define RENUMBER TPZSloanRenumbering()
-//#define RENUMBER TPZCutHillMcKee()
 #endif
 
 static TPZOneShapeRestraint SetupPyramidRestraint(TPZCompEl *cel, int side);
@@ -525,7 +505,6 @@ void TPZCompMeshTools::PutinSubmeshes(TPZCompMesh *cmesh, std::set<int64_t> &eli
     }
     subcmesh->MakeAllInternal();
 //    int numthreads = 0;
-//    subcmesh->SetAnalysisSkyline(numthreads, 0, 0);
 }
 
 

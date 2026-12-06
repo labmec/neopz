@@ -306,12 +306,11 @@ void TPZGenSubStruct::IdentifyCornerNodes()
 	int nindep = fCMesh->NIndependentConnects();
 	//  int neq = fCMesh->NEquations();
 	fCMesh->ComputeElGraph(elementgraph,elementgraphindex);
-	int nel = elementgraphindex.NElements()-1;
-	TPZRenumbering renum(nel,nindep);
+
     //nodeset.Print(file,elementgraphindex,elementgraph);
 	std::cout << "Convert Graph ";
 	TPZSimpleTimer convertgraph;
-	renum.ConvertGraph(elementgraph,elementgraphindex,nodeset.Nodegraph(),nodeset.Nodegraphindex());
+	TPZRenumbering::ConvertGraph(nindep, elementgraph,elementgraphindex,nodeset.Nodegraph(),nodeset.Nodegraphindex());
     std::cout << convertgraph.ReturnTimeString();
 	//   cout << "nodegraphindex " << nodeset.Nodegraphindex() << endl;
 	//   cout << "nodegraph " << nodeset.Nodegraph() << endl;

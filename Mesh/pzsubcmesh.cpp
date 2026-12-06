@@ -1460,9 +1460,9 @@ void TPZSubCompMesh::SetAnalysisSkyline(int numThreads, int preconditioned){
 	
 }
 
-void TPZSubCompMesh::SetAnalysisSkyline(int numThreads, int preconditioned, TPZAutoPointer<TPZRenumbering> renumber){
+void TPZSubCompMesh::SetAnalysisSkyline(int numThreads, int preconditioned, RenumType renumbering){
     fAnalysis = new TPZSubMeshAnalysis;
-    fAnalysis->SetRenumber(renumber);
+    fAnalysis->SetRenumbering(renumbering);
     fAnalysis->SetCompMesh(this, RenumType::EDefault);
     TPZAutoPointer<TPZStructMatrix> str = NULL;
     

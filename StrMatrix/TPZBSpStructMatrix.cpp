@@ -38,10 +38,6 @@ TPZMatrix<TVar> * TPZBSpStructMatrix<TVar,TPar>::Create(){
     TPZVec<int64_t> elgraphindex;
 	//    int nnodes = 0;
     this->fMesh->ComputeElGraph(elgraph,elgraphindex);
-    /**Creates a element graph*/
-    TPZRenumbering metis;
-    metis.SetElementsNodes(elgraphindex.NElements() -1 ,this->fMesh->NIndependentConnects());
-    metis.SetElementGraph(elgraph,elgraphindex);
 	
     TPZManVector<int64_t> nodegraph;
     TPZManVector<int64_t> nodegraphindex;
@@ -49,7 +45,7 @@ TPZMatrix<TVar> * TPZBSpStructMatrix<TVar,TPar>::Create(){
      *converts an element graph structure into a node graph structure
      *those vectors have size ZERO !!!
      */
-    metis.ConvertGraph(elgraph,elgraphindex,nodegraph,nodegraphindex);
+    TPZRenumbering::ConvertGraph(this->fMesh->NIndependentConnects(), elgraph,elgraphindex,nodegraph,nodegraphindex);
     /**vector sizes*/
     int64_t i;
     int64_t nblock = nodegraphindex.NElements()-1;

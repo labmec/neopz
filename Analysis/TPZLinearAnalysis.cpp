@@ -294,7 +294,9 @@ void TPZLinearAnalysis::SetSolver(const TPZSolver &solver){
 
 void TPZLinearAnalysis::SetCompMesh(TPZCompMesh *cmesh, RenumType optimize){
   TPZAnalysis::SetCompMesh(cmesh,optimize);
-  fRhs.SetSolType(this->fSolType);
+  if (fRhs.GetSolType() != this->fSolType) {
+    fRhs.SetSolType(this->fSolType);
+  }
 }
 
 

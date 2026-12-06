@@ -12,11 +12,10 @@
 #include <set>
 #include <algorithm>
 #include "pzlog.h"
-#include <algorithm>
+#include <stdexcept>
+#include <vector>
 
 #include "TPZSimpleTimer.h"
-#include "Hash/TPZHash.h"
-#include "TPZStream.h"
 #include "pzcmesh.h"
 #include "pzcompel.h"
 #include "TPZThreadPool.h"
@@ -28,151 +27,171 @@ static TPZLogger logger("pz.renumbering");
 
 using namespace std;
 
-void TPZRenumbering::NodeToElGraph(const TPZVec<int64_t> &elgraph, const TPZVec<int64_t> &elgraphindex,
-                                   TPZVec<int64_t> &nodtoelgraph, TPZVec<int64_t> &nodtoelgraphindex) {
-    
-    /*
-      nelcon: number of elements connected to a given node
-     */
-	TPZVec<int64_t> nelcon(fNNodes+1,0);
-  	int64_t nod,last = elgraphindex[fNElements];
-  	for(nod = 0; nod<last; nod++) {
-		nelcon[elgraph[nod]]++;
-  	}
-	nodtoelgraphindex = nelcon;
-	//shifts one position to the right
-  	for(nod=fNNodes; nod>0; nod--) nodtoelgraphindex[nod] = nodtoelgraphindex[nod-1];
-  	nodtoelgraphindex[0] = 0;
-    //accumulate values
-  	for(nod=1;nod<=fNNodes;nod++) nodtoelgraphindex[nod] += nodtoelgraphindex[nod-1];
-	
-	nodtoelgraph.Resize(nodtoelgraphindex[fNNodes]);
-	nodtoelgraph.Fill (-1);
-	
-
-    //this structure has the first (free) position for a given node on nodetoelgraph
-    //initially, it coincides with nodetoelgraphindex (but we will ignore last position)
-    TPZVec<int64_t> nodtoelgraphposition(nodtoelgraphindex);
-    nodtoelgraphposition.Resize(fNNodes);
-
-    //now we just need to figure out which elements are connected to each node
-	int64_t el;
-  	for(el=0; el<fNElements; el++) {
-		int64_t firstnode = elgraphindex[el];
-		int64_t lastnode = elgraphindex[el+1];
-		for(nod=firstnode;nod<lastnode;nod++) {
-			int64_t gnod = elgraph[nod];
-            nodtoelgraph[nodtoelgraphposition[gnod]] = el;
-            nodtoelgraphposition[gnod]++;
-#ifdef PZDEBUG
-            if (nodtoelgraphposition[gnod] > nodtoelgraphindex[gnod+1]) {
-                PZError << __PRETTY_FUNCTION__ << " wrong data structure\n";
-            }
-#endif
-            /*
-			int firstel= nodtoelgraphindex[gnod];
-			int lastel = nodtoelgraphindex[gnod+1];
-			while(firstel<lastel && nodtoelgraph[firstel] != -1) firstel++;
-			if(firstel == lastel) {
-				PZError << "TPZCompMesh::ComputeConnecttoElGraph wrong data structure\n";
-				continue;
-			} else {
-				nodtoelgraph[firstel] = el;
-			}
-            */
-		}
-  	}
-#ifdef PZDEBUG
-    for(int in = 0; in < fNNodes; in++){
-        if(nodtoelgraphposition[in] != nodtoelgraphindex[in+1]){
-            DebugStop();
+namespace {
+void ValidateElementGraph(int64_t nnodes, const TPZVec<int64_t>& graph,
+                          const TPZVec<int64_t>& index)
+{
+    if (nnodes < 0 || index.size() == 0 || index[0] != 0) {
+        throw std::invalid_argument("TPZRenumbering: invalid node count or CSR offsets");
+    }
+    for (int64_t i = 1; i < index.size(); ++i) {
+        if (index[i] < index[i - 1] || index[i] > graph.size()) {
+            throw std::invalid_argument("TPZRenumbering: invalid element CSR offsets");
         }
     }
-#endif
+    if (index[index.size() - 1] != graph.size()) {
+        throw std::invalid_argument("TPZRenumbering: element CSR size mismatch");
+    }
+    for (const auto node : graph) {
+        if (node < 0 || node >= nnodes) {
+            throw std::invalid_argument("TPZRenumbering: node index out of range");
+        }
+    }
+}
 }
 
-void TPZRenumbering::ConvertGraph(const TPZVec<int64_t> &elgraph, const TPZVec<int64_t> &elgraphindex,
-                                  TPZManVector<int64_t> &nodegraph, TPZManVector<int64_t> &nodegraphindex) {
-    TPZSimpleTimer convert("TPZRenumbering::ConvertGraph");
-    int64_t nod, el;
-    TPZVec<int64_t> nodtoelgraphindex;
-    TPZVec<int64_t> nodtoelgraph;
+RenumType TPZRenumbering::EffectiveScheme(RenumType type)
+{
+    switch (type) {
+        case RenumType::EDefault:
+        case RenumType::EMetis:
+#ifdef PZ_USING_METIS
+            return RenumType::EMetis;
+#else
+            if (type == RenumType::EMetis) {
+                std::cout << "METIS not available, using Sloan for renumbering\n";
+            }
+            return RenumType::ESloan;
+#endif
+        case RenumType::ENone:
+        case RenumType::ESloan:
+        case RenumType::ECutHillMcKee:
+        case RenumType::ECutHillMcKeeFast:
+        case RenumType::ELegacySloan:
+            return type;
+        case RenumType::EBoostCuthillMcKee:
+        case RenumType::EBoostCuthillMcKeeExpensive:
+        case RenumType::EBoostSloan:
+        case RenumType::EBoostCuthillMcKeeCompressed:
+#ifdef USING_BOOST
+            return type;
+#else
+            throw std::invalid_argument("TPZRenumbering: Boost ordering requires USING_BOOST");
+#endif
+    }
+    throw std::invalid_argument("TPZRenumbering: invalid renumbering scheme");
+}
 
-    //now we have a graph that states, for each node, which elements are connected to it
-    NodeToElGraph(elgraph, elgraphindex, nodtoelgraph, nodtoelgraphindex);
+void TPZRenumbering::Apply(TPZCompMesh& mesh, RenumType type)
+{
+    const auto effective = EffectiveScheme(type);
+    if (effective == RenumType::ENone) return;
+    const auto nnodes = mesh.NIndependentConnects();
+    if (nnodes == 0) return;
+    TPZStack<int64_t> graph, index;
+    mesh.ComputeElGraph(graph, index);
+    TPZVec<int64_t> perm, iperm;
+    Resequence(nnodes, graph, index, perm, iperm, effective);
+    mesh.Permute(perm);
+}
 
-    nodegraphindex.Resize(fNNodes + 1);
-    nodegraphindex.Fill(0);
+void TPZRenumbering::Resequence(int64_t nnodes, const TPZVec<int64_t>& elgraph,
+                               const TPZVec<int64_t>& elgraphindex,
+                               TPZVec<int64_t>& perm, TPZVec<int64_t>& iperm,
+                               RenumType type)
+{
+    if (&perm == &iperm) {
+        throw std::invalid_argument("TPZRenumbering: permutation outputs must be distinct");
+    }
+    const auto effective = EffectiveScheme(type);
+    ValidateElementGraph(nnodes, elgraph, elgraphindex);
+    TPZVec<int64_t> order(nnodes);
+    if (effective == RenumType::ENone || nnodes == 0) {
+        for (int64_t i = 0; i < nnodes; ++i) order[i] = i;
+    } else if (effective == RenumType::ELegacySloan) {
+        ResequenceLegacySloan(nnodes, elgraph, elgraphindex, order);
+    } else {
+        TPZManVector<int64_t> nodegraph, nodegraphindex;
+        ConvertGraph(nnodes, elgraph, elgraphindex, nodegraph, nodegraphindex);
+        switch (effective) {
+            case RenumType::ESloan:
+                ResequenceSloan(nodegraph, nodegraphindex, order);
+                break;
+            case RenumType::ECutHillMcKee:
+            case RenumType::ECutHillMcKeeFast:
+                ResequenceCuthillMcKee(nodegraph, nodegraphindex,
+                                      effective == RenumType::ECutHillMcKee, order);
+                break;
+            case RenumType::EMetis:
+                ResequenceMetis(nodegraph, nodegraphindex, order);
+                break;
+            default:
+                ResequenceBoost(nodegraph, nodegraphindex, effective, order);
+                break;
+        }
+    }
+    if (order.size() != nnodes) {
+        throw std::runtime_error("TPZRenumbering: incomplete ordering");
+    }
+    TPZVec<int64_t> inverse(nnodes, -1);
+    for (int64_t next = 0; next < nnodes; ++next) {
+        const auto old = order[next];
+        if (old < 0 || old >= nnodes || inverse[old] != -1) {
+            throw std::runtime_error("TPZRenumbering: ordering is not a permutation");
+        }
+        inverse[old] = next;
+    }
+    // Assign only after the complete ordering has passed validation.
+    perm = inverse;
+    iperm = order;
+}
 
-    /** MEMORY ALLOC
-        a small test (80k elements) didn't show a lot of difference,
-        since now TPZVec will always allocate memory with a given margin.
-        therefore we are allocating the correct size
+void TPZRenumbering::NodeToElGraph(int64_t nnodes, const TPZVec<int64_t>& elgraph,
+                                  const TPZVec<int64_t>& elgraphindex,
+                                  TPZVec<int64_t>& nodetoelgraph,
+                                  TPZVec<int64_t>& nodetoelgraphindex)
+{
+    ValidateElementGraph(nnodes, elgraph, elgraphindex);
+    nodetoelgraphindex.Resize(nnodes + 1);
+    nodetoelgraphindex.Fill(0);
+    for (const auto node : elgraph) ++nodetoelgraphindex[node + 1];
+    for (int64_t node = 0; node < nnodes; ++node) {
+        nodetoelgraphindex[node + 1] += nodetoelgraphindex[node];
+    }
+    nodetoelgraph.Resize(elgraph.size());
+    TPZVec<int64_t> position(nodetoelgraphindex);
+    for (int64_t el = 0; el + 1 < elgraphindex.size(); ++el) {
+        for (auto i = elgraphindex[el]; i < elgraphindex[el + 1]; ++i) {
+            nodetoelgraph[position[elgraph[i]]++] = el;
+        }
+    }
+}
 
-        
-    constexpr int64_t nodegraphincrement = 100000;
-    nodegraph.Resize(nodegraphincrement);
-    */
-    int64_t nextfreeindex = 0;
-    for (nod = 0; nod < fNNodes; nod++) {
-        int64_t firstel = nodtoelgraphindex[nod];
-        int64_t lastel = nodtoelgraphindex[nod + 1];
-        TPZManVector<int64_t,1000> nodecon;
-        for (el = firstel; el < lastel; el++) {
-            int64_t gel = nodtoelgraph[el];
-            int64_t firstelnode = elgraphindex[gel];
-            int64_t lastelnode = elgraphindex[gel + 1];
-            for(auto in = firstelnode; in < lastelnode; in++){
-                nodecon.push_back(elgraph[in]);
+void TPZRenumbering::ConvertGraph(int64_t nnodes, const TPZVec<int64_t>& elgraph,
+                                 const TPZVec<int64_t>& elgraphindex,
+                                 TPZManVector<int64_t>& nodegraph,
+                                 TPZManVector<int64_t>& nodegraphindex)
+{
+    TPZVec<int64_t> nodetoelgraph, nodetoelgraphindex;
+    NodeToElGraph(nnodes, elgraph, elgraphindex, nodetoelgraph, nodetoelgraphindex);
+    nodegraph.Resize(0);
+    nodegraphindex.Resize(nnodes + 1);
+    nodegraphindex[0] = 0;
+    for (int64_t node = 0; node < nnodes; ++node) {
+        std::vector<int64_t> adjacent;
+        for (auto i = nodetoelgraphindex[node]; i < nodetoelgraphindex[node + 1]; ++i) {
+            const auto el = nodetoelgraph[i];
+            for (auto j = elgraphindex[el]; j < elgraphindex[el + 1]; ++j) {
+                if (elgraph[j] != node) adjacent.push_back(elgraph[j]);
             }
         }
-        {
-            //we erase ourselves from the node graph
-            auto new_end = std::remove(nodecon.begin(),nodecon.end(),nod);
-            auto new_size = new_end - nodecon.begin();
-            nodecon.Resize(new_size);
-            RemoveDuplicates(nodecon);
-            std::sort(nodecon.begin(),nodecon.end());
-        }
-        /** MEMORY ALLOC
-        while (nextfreeindex + nodecon.size() >= nodegraph.size()) nodegraph.Resize(nodegraph.NElements() + nodegraphincrement,0);
-        */
-        nodegraph.Resize(nodegraph.size()+nodecon.size());
-        
-        for (auto it = nodecon.begin(); it != nodecon.end(); it++) nodegraph[nextfreeindex++] = *it;
-        
-        nodegraphindex[nod + 1] = nextfreeindex;
+        std::sort(adjacent.begin(), adjacent.end());
+        adjacent.erase(std::unique(adjacent.begin(), adjacent.end()), adjacent.end());
+        const auto first = nodegraph.size();
+        nodegraph.Resize(first + adjacent.size());
+        for (std::size_t i = 0; i < adjacent.size(); ++i) nodegraph[first + i] = adjacent[i];
+        nodegraphindex[node + 1] = nodegraph.size();
     }
-    //we want to avoid a zero sized nodegraph. nodegraphindex will have all entries 0
-    if(nodegraph.size() == 0){nodegraph.Resize(1,-1);}
-    //    std::cout << convert.processName().c_str()  << convert << std::endl;
-}
-
-TPZRenumbering::TPZRenumbering(int64_t NElements, int64_t NNodes){
-	fNElements = NElements;
-	fNNodes = NNodes;
-}
-
-int TPZRenumbering::ClassId() const {
-    return Hash("TPZRenumbering");
-}
-
-void TPZRenumbering::Read(TPZStream& buf, void* context) {
-    buf.Read(&fHDivPermute);
-    buf.Read(&fNElements);
-    buf.Read(&fNNodes);
-    buf.Read(fNodeWeights);
-    buf.Read(fElementGraph);
-    buf.Read(fElementGraphIndex);
-}
-
-void TPZRenumbering::Write(TPZStream& buf, int withclassid) const {
-    buf.Write(&fHDivPermute);
-    buf.Write(&fNElements);
-    buf.Write(&fNNodes);
-    buf.Write(fNodeWeights);
-    buf.Write(fElementGraph);
-    buf.Write(fElementGraphIndex);
 }
 
 int64_t TPZRenumbering::ColorNodes(TPZVec<int64_t> &nodegraph, TPZVec<int64_t> &nodegraphindex, TPZVec<int> &family, TPZVec<int> &colors) {
@@ -312,7 +331,7 @@ int64_t TPZRenumbering::ColorElements(const TPZCompMesh *cmesh, const TPZVec<int
     return n_colors;
 }
 
-void TPZRenumbering::Print(TPZVec<int64_t> &graph, TPZVec<int64_t> &graphindex, const std::string name, std::ostream& out) {
+void TPZRenumbering::Print(const TPZVec<int64_t> &graph, const TPZVec<int64_t> &graphindex, const std::string name, std::ostream& out) {
     out << "Graph: " << name << endl;
     for (int64_t i = 0; i < graphindex.NElements() - 1; i++) {
         out << "Graph item: " << i << "\t";
@@ -388,17 +407,15 @@ void ResequenceByGeometry(TPZCompMesh *cmesh, const TPZVec<REAL> &normal) {
 /**
  * Convert a traditional elgraph to an element to element graph
  */
-void TPZRenumbering::ConvertToElementoToElementGraph(TPZVec<int64_t> &elgraph, TPZVec<int64_t> &elgraphindex,
-													 TPZVec<int64_t> &eltoelgraph, TPZVec<int> &eltoelweight, TPZVec<int64_t> &eltoelgraphindex)
+void TPZRenumbering::ConvertToElementoToElementGraph(int64_t nnodes, const TPZVec<int64_t> &elgraph, const TPZVec<int64_t> &elgraphindex,
+													 TPZVec<int64_t> &eltoelgraph, TPZVec<int> &eltoelweight, TPZVec<int64_t> &eltoelgraphindex, const TPZVec<int> &nodeweights)
 {
-    Print(elgraph,elgraphindex,"elgraph");
 	TPZVec<int64_t> nodegraph;
 	TPZVec<int64_t> nodegraphindex;
 #ifdef PZ_LOG
 	if(logger.isDebugEnabled()) LOGPZ_DEBUG(logger, "before NodeToElGraph")
 #endif
-	NodeToElGraph(elgraph,elgraphindex,nodegraph,nodegraphindex);
-    Print(nodegraph,nodegraphindex,"nodetoelgraph");
+	NodeToElGraph(nnodes,elgraph,elgraphindex,nodegraph,nodegraphindex);
 #ifdef PZ_LOG
 	if(logger.isDebugEnabled()) LOGPZ_DEBUG(logger, "after NodeToElGraph")
 #endif
@@ -426,7 +443,7 @@ void TPZRenumbering::ConvertToElementoToElementGraph(TPZVec<int64_t> &elgraph, T
 				if(element != iel)
 				{
 					int nweight = 0;
-					if(node < fNodeWeights.NElements()) nweight = fNodeWeights[node];
+					if(node < nodeweights.NElements()) nweight = nodeweights[node];
 					elset[element] += nweight;
 				}
 			}
@@ -448,44 +465,29 @@ void TPZRenumbering::ConvertToElementoToElementGraph(TPZVec<int64_t> &elgraph, T
 	}
 	eltoelgraph.Resize(eltoelgraphindex[nelements]);
 	eltoelweight.Resize(eltoelgraph.NElements());
-    Print(eltoelgraph,eltoelgraphindex,"eltoel");
-}
-
-void TPZRenumbering::SetElementGraph(TPZVec<int64_t> &elgraph, TPZVec<int64_t> &elgraphindex){
-#ifdef SLOANDEBUG
-	Print(elgraph, elgraphindex, "original element graph", cout);
-#endif
-	fElementGraph = elgraph;
-	fElementGraphIndex = elgraphindex;
-}
-
-void TPZRenumbering::ClearDataStructures(){
-	fNodeWeights.Resize(0);
-	fElementGraph.Resize(0);
-	fElementGraphIndex.Resize(0);
 }
 
 /**
  * Analyse the graph, find the corner nodes
  */
-void TPZRenumbering::CornerEqs(unsigned int mincorners, int64_t nelconsider, std::set<int> &eligible, std::set<int> &cornernodes)
+void TPZRenumbering::CornerEqs(int64_t nnodes, const TPZVec<int64_t>& elgraph, const TPZVec<int64_t>& elgraphindex, unsigned int mincorners, int64_t nelconsider, const std::set<int> &eligible, std::set<int> &cornernodes)
 {
 	
 	TPZVec<int64_t> nodtoelgraphindex;
 	TPZVec<int64_t> nodtoelgraph;
 	int64_t sub = 0;
 	
-	NodeToElGraph(fElementGraph,fElementGraphIndex,nodtoelgraph,nodtoelgraphindex);
+	NodeToElGraph(nnodes,elgraph,elgraphindex,nodtoelgraph,nodtoelgraphindex);
 	
-	int64_t nelem = fElementGraphIndex.NElements()-1;
-    if (nelconsider > nelem) {
-        DebugStop();
+	int64_t nelem = elgraphindex.NElements()-1;
+    if (nelconsider < 0 || nelconsider > nelem) {
+        throw std::invalid_argument("TPZRenumbering: invalid number of corner elements");
     }
 	int64_t element;
 	for (element=0; element < nelconsider; element++) 
 	{
-		int64_t firstindex = fElementGraphIndex[element];
-		int64_t lastindex = fElementGraphIndex[element+1];
+		int64_t firstindex = elgraphindex[element];
+		int64_t lastindex = elgraphindex[element+1];
 		if (firstindex == lastindex) {
 			continue;
 		}
@@ -499,7 +501,7 @@ void TPZRenumbering::CornerEqs(unsigned int mincorners, int64_t nelconsider, std
 		int64_t ind;
 		int64_t maxelcon = 0;
 		for (ind=firstindex; ind<lastindex; ind++) {
-			int64_t node = fElementGraph[ind];
+			int64_t node = elgraph[ind];
 			int64_t firstelind = nodtoelgraphindex[node];
 			int64_t lastelind = nodtoelgraphindex[node+1];
 			std::set<int64_t> elcon;
@@ -537,7 +539,7 @@ void TPZRenumbering::CornerEqs(unsigned int mincorners, int64_t nelconsider, std
 		for (itf=connectivities.begin(); itf != connectivities.end(); itf++)
 		{
 			map_type::reverse_iterator it = connectivities.rbegin();
-			while (it->first > itf->first && it!=connectivities.rend()) 
+			while (it!=connectivities.rend() && it->first > itf->first)
 			{
 				std::set<int64_t>::iterator smallsetbeg, smallsetend, largesetbeg, largesetend;
 				smallsetbeg = itf->second.second.begin();
@@ -552,7 +554,7 @@ void TPZRenumbering::CornerEqs(unsigned int mincorners, int64_t nelconsider, std
 			}
 			// the set is not included in any
 			// we allready put the maxconnect nodes on the stack
-			if (it->first == itf->first && it->first != maxconnect) {
+			if (it != connectivities.rend() && it->first == itf->first && it->first != maxconnect) {
                 int64_t seqnum = itf->second.first;
                 if (eligible.find(seqnum) != eligible.end()) 
                 {
@@ -619,9 +621,12 @@ void TPZRenumbering::CornerEqs(unsigned int mincorners, int64_t nelconsider, std
  */
 void TPZRenumbering::PlotElementGroups(const std::string &filename, TPZCompMesh *cmesh)
 {
+    if (!cmesh) throw std::invalid_argument("TPZRenumbering: null mesh");
+    TPZStack<int64_t> elgraph, elgraphindex;
+    cmesh->ComputeElGraph(elgraph, elgraphindex);
     TPZVec<int64_t> eltoelgraph, eltoelgraphindex;
     TPZVec<int> eltoelweight;
-    ConvertToElementoToElementGraph(fElementGraph, fElementGraphIndex, eltoelgraph, eltoelweight, eltoelgraphindex);
+    ConvertToElementoToElementGraph(cmesh->NIndependentConnects(), elgraph, elgraphindex, eltoelgraph, eltoelweight, eltoelgraphindex);
     Print(eltoelgraph,eltoelgraphindex,"EltoEl");
     
     TPZVec<int> elgroup(cmesh->NElements(),-1);
@@ -637,7 +642,7 @@ void TPZRenumbering::PlotElementGroups(const std::string &filename, TPZCompMesh 
             if(first == last) continue;
             elgroup[el] = count;
             elgroupR[el] = count;
-            elcheck.insert(&eltoelgraph[first],&eltoelgraph[last]);
+            elcheck.insert(eltoelgraph.begin() + first, eltoelgraph.begin() + last);
             while (elcheck.size()) {
                 for(auto it : elcheck) if(elgroup[it] == -1) elgroup[it] = count;
                 std::set<int64_t> other;
@@ -668,6 +673,3 @@ void TPZRenumbering::PlotElementGroups(const std::string &filename, TPZCompMesh 
     std::ofstream file(filename);
     TPZVTKGeoMesh::PrintCMeshVTK(cmesh, file, elgroupR,"elgroup");
 }
-
-
-template class TPZRestoreClass<TPZRenumbering>;

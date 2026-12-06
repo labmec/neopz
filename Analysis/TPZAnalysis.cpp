@@ -17,12 +17,10 @@
 #include <map>                             // for __map_iterator, map, map<>...
 #include <string>                          // for allocator, basic_string
 #include <utility>                         // for pair
+#include <stdexcept>
 #include "TPZLagrangeMultiplier.h"         // for TPZLagrangeMultiplier
-#include "TPZSloanRenumbering.h"           // for TPZSloanRenumbering
-#include "TPZCutHillMcKee.h"
-#ifdef PZ_USING_METIS
-#include "pzmetis.h"
-#endif
+#include "TPZStream.h"
+#include "TPZPersistenceManager.h"
 #include "pzadmchunk.h"                    // for TPZAdmChunkVector
 #include "pzbdstrmatrix.h"                 // for TPZBlockDiagonalStructMatrix
 #include "pzblock.h"                       // for TPZBlock
@@ -56,9 +54,6 @@
 #include "TPZSimpleTimer.h"
 #include "pzelementgroup.h"
 #include "TPZJacobiPrecond.h"
-#ifdef WIN32
-#include "pzsloan.h"                       // for TPZSloan
-#endif
 
 #ifdef PZ_LOG
 static TPZLogger logger("pz.analysis");
@@ -66,32 +61,13 @@ static TPZLogger loggerError("pz.analysis.error");
 static TPZLogger loggerPrecond("pz.analysis.precondgraph");
 #endif
 
-//@orlandini: does anyone know if boost renumbering still works?
-//@shauer: I don't think so. This #define structure is also now deprecated. I vote for deleting
-#undef USE_BOOST_RENUMBERING
-#if defined(USING_BOOST) && defined(USE_BOOST_RENUMBERING)
-#include "TPZBoostGraph.h"
-/**
- * @brief Renumbering will use boost library.
- * @ingroup analysis
- */
-#define RENUMBER TPZBoostGraph(TPZBoostGraph::KMCExpensive))
-#else
-/**
- * @brief Renumbering will use sloan library.
- * @ingroup analysis
- */
-
-//#ifdef PZ_USING_METIS
-//#define RENUMBER TPZMetis()
-//#else
-//#define RENUMBER TPZSloanRenumbering()
-//#endif
-//#define RENUMBER TPZCutHillMcKee() //TPZCutHillMcKee usually performs worse than metis and sloan. Use carefully
-
-#endif
-
 using namespace std;
+
+namespace {
+// The former pointer slot held an object ID >= -1. Reject that archive layout
+// explicitly: the removed renumbering hierarchy has no automatic conversion.
+constexpr int64_t renumberingStreamMarker = -20261206;
+}
 
 void TPZAnalysis::SetStructuralMatrix(TPZStructMatrix &strmatrix){
 	fStructMatrix = TPZAutoPointer<TPZStructMatrix>(strmatrix.Clone());
@@ -140,66 +116,32 @@ TPZAnalysis::TPZAnalysis(TPZCompMesh *mesh, const RenumType& renumtype, std::ost
 TPZRegisterClassId(&TPZAnalysis::ClassId),
 fSolType(mesh->GetSolType()),
 // fRhs(fSolType == EComplex ? true : false),
-fSolution(fSolType == EComplex ? true : false)
+fSolution(fSolType == EComplex ? true : false),
+fRenumType(renumtype)
 {
   //we must not call virtual methods in constructor
-  RenumType mustOptimizeBandwidth = RenumType::ENone;
-  if (renumtype != RenumType::ENone){
-    CreateRenumberObject(renumtype);
-    mustOptimizeBandwidth = RenumType::EDefault;
-  }
-  this->SetCompMeshInit(mesh, mustOptimizeBandwidth);
+  this->SetCompMeshInit(mesh, renumtype);
 }
 
 TPZAnalysis::TPZAnalysis(TPZAutoPointer<TPZCompMesh> mesh, const RenumType& renumtype, std::ostream &out) :
 TPZRegisterClassId(&TPZAnalysis::ClassId),
 fSolType(mesh->GetSolType()),
 // fRhs(fSolType == EComplex ? true : false),
-fSolution(fSolType == EComplex ? true : false)
+fSolution(fSolType == EComplex ? true : false),
+fRenumType(renumtype)
 {
   //we must not call virtual methods in constructor
-  RenumType mustOptimizeBandwidth = RenumType::ENone;
-  if (renumtype != RenumType::ENone){
-    CreateRenumberObject(renumtype);
-    mustOptimizeBandwidth = RenumType::EDefault;
-  }
-	this->SetCompMeshInit(mesh.operator ->(), mustOptimizeBandwidth);
-}
-
-void TPZAnalysis::CreateRenumberObject(const RenumType& renumtype) {
-  switch (renumtype) {
-    case RenumType::ENone:
-      fRenumber = nullptr;
-      return;
-    case RenumType::ECutHillMcKee:
-      fRenumber = new TPZCutHillMcKee(true);
-      return;
-    case RenumType::ECutHillMcKeeFast:
-      fRenumber = new TPZCutHillMcKee(false);
-      return;
-    case RenumType::EDefault:
-    case RenumType::EMetis:
-#ifdef PZ_USING_METIS
-      fRenumber = new TPZMetis;
-      return;
-#else
-      if(renumtype==RenumType::EMetis){
-        //maybe we ended up here because of EDefault,
-        //no need to print the message then
-        std::cout<<__PRETTY_FUNCTION__
-                 <<":\nMetis not available, setting Sloan for renumbering"
-                 <<std::endl;
-      }
-#endif
-    case RenumType::ESloan:
-      fRenumber = new TPZSloanRenumbering;
-      return;
-  }
-  DebugStop();
+	this->SetCompMeshInit(mesh.operator ->(), renumtype);
 }
 
 void TPZAnalysis::SetCompMeshInit(TPZCompMesh *mesh, RenumType mustOptimizeBandwidth)
 {
+  if (mustOptimizeBandwidth != RenumType::ENone &&
+      mustOptimizeBandwidth != RenumType::EDefault) {
+      fRenumType = mustOptimizeBandwidth;
+  }
+  const bool optimize = mustOptimizeBandwidth != RenumType::ENone &&
+                        fRenumType != RenumType::ENone;
   if(mesh)
     {
         fCompMesh = mesh;
@@ -220,17 +162,17 @@ void TPZAnalysis::SetCompMeshInit(TPZCompMesh *mesh, RenumType mustOptimizeBandw
         if(fSolver) fSolver->ResetMatrix();
 //        fCompMesh->InitializeBlock();
         int64_t neq = fCompMesh->NEquations();
-        if(neq > 20000 && mustOptimizeBandwidth != RenumType::ENone)
+        if(neq > 20000 && optimize)
         {
             std::cout << __PRETTY_FUNCTION__ << " optimizing bandwidth neq = " << neq << "\n";
             std::cout.flush();
         }
-        if(mustOptimizeBandwidth != RenumType::ENone)
+        if(optimize)
         {
             TPZSimpleTimer bd("Optimize bandwidth",false);
             OptimizeBandwidth();
         }
-        if(neq > 20000 && mustOptimizeBandwidth != RenumType::ENone)
+        if(neq > 20000 && optimize)
         {
             std::cout << __PRETTY_FUNCTION__ << " optimizing bandwidth finished\n";
             std::cout.flush();
@@ -274,83 +216,17 @@ void TPZAnalysis::CleanUp()
     fGeoMesh = nullptr;
     fSolution.Redim(0,0);
     fStructMatrix = nullptr;
-    fRenumber = nullptr;
+    fRenumType = RenumType::EDefault;
     
 }
 
 
 void TPZAnalysis::OptimizeBandwidth() {
-	//enquanto nao compilamos o BOOST no windows, vai o sloan antigo
-#ifdef WIN32
-	if(!fCompMesh) return;
-//    fCompMesh->InitializeBlock();
-	TPZVec<int64_t> perm,iperm;
-	
-	TPZStack<int64_t> elgraph;
-	TPZStack<int64_t> elgraphindex;
-	int64_t nindep = fCompMesh->NIndependentConnects();
-	fCompMesh->ComputeElGraph(elgraph,elgraphindex);
-	int64_t nel = elgraphindex.NElements()-1;
-	TPZSloan sloan(nel,nindep);
-	sloan.SetElementGraph(elgraph,elgraphindex);
-	sloan.Resequence(perm,iperm);
-	fCompMesh->Permute(perm);
-#else
-	if(!fCompMesh) return;
-//    fCompMesh->InitializeBlock();
-	
-	TPZVec<int64_t> perm,iperm;
-	
-	TPZStack<int64_t> elgraph,elgraphindex;
-	int64_t nindep = fCompMesh->NIndependentConnects();
-    
-    /// if there are no connects, there is no bandwidth to be optimized
-    if(nindep == 0) return;
-    
-	fCompMesh->ComputeElGraph(elgraph,elgraphindex);
-	int64_t nel = elgraphindex.NElements()-1;
-	int64_t el,ncel = fCompMesh->NElements();
-	int maxelcon = 0;
-	for(el = 0; el<ncel; el++)
-	{
-		TPZCompEl *cel = fCompMesh->ElementVec()[el];
-		if(!cel) continue;
-		std::set<int64_t> indepconlist,depconlist;
-		cel->BuildConnectList(indepconlist,depconlist);
-		int64_t locnindep = indepconlist.size();
-		maxelcon = maxelcon < locnindep ? locnindep : maxelcon;
-	}
-	fRenumber->SetElementsNodes(nel,nindep);
-	fRenumber->SetElementGraph(elgraph,elgraphindex);
-#ifdef PZ_LOG2
-    if(logger.isDebugEnabled())
-    {
-        std::stringstream sout;
-        fRenumber->Print(elgraph, elgraphindex, "Elgraph of submesh", sout);
-        LOGPZ_DEBUG(logger, sout.str())
-    }
-#endif
-    bool shouldstop = false;
-    try {
-        fRenumber->Resequence(perm,iperm);
-    } catch(...)
-    {
-        fRenumber->PlotElementGroups("ElementGroups.vtk", fCompMesh);
-        std::ofstream out("fElementGroups.txt");
-        fCompMesh->Print(out);
-        shouldstop = true;
-    }
-    if(shouldstop) DebugStop();
-    
-	fCompMesh->Permute(perm);
-    if (nel > 100000) {
-        std::cout << "Applying Saddle Permute\n";
-    }
+    if (!fCompMesh || fRenumType == RenumType::ENone ||
+        fCompMesh->NIndependentConnects() == 0) return;
+
+    TPZRenumbering::Apply(*fCompMesh, fRenumType);
     fCompMesh->SaddlePermute();
-//    fCompMesh->SaddlePermute2();
-	
-#endif
-	
 }
 
 /** @brief Determine the number of load cases from the material objects and return its value */
@@ -1130,11 +1006,9 @@ TPZMatrixSolver<TVar> *TPZAnalysis::BuildPreconditioner(Precond::Type preconditi
       if such an element is at position i, then elemengraphindex[i] = elementgraphindex[i+1]
      */
 		fCompMesh->ComputeElGraph(elementgraph,elementgraphindex);
-		int64_t nel = elementgraphindex.NElements()-1;
-		TPZRenumbering renum(nel,nindep);
-        //this call will generate, based on the element graph, a graph that illustrates
-        //connectivity between nodes
-		renum.ConvertGraph(elementgraph,elementgraphindex,nodeset.Nodegraph(),nodeset.Nodegraphindex());
+        // Generate the node connectivity graph from the element graph.
+        TPZRenumbering::ConvertGraph(nindep, elementgraph, elementgraphindex,
+                                    nodeset.Nodegraph(), nodeset.Nodegraphindex());
 		nodeset.AnalyseGraph();
 
 		TPZStack<int64_t> blockgraph,blockgraphindex;
@@ -1458,7 +1332,9 @@ void TPZAnalysis::Write(TPZStream &buf, int withclassid) const{
     buf.Write(&fStep);
     buf.Write(&fNthreadsError);
     TPZPersistenceManager::WritePointer(fStructMatrix.operator ->(), &buf);
-    TPZPersistenceManager::WritePointer(fRenumber.operator ->(), &buf);
+    buf.Write(&renumberingStreamMarker);
+    const int renumberingType = static_cast<int>(fRenumType);
+    buf.Write(&renumberingType);
     fTable.Write(buf,withclassid);
     buf.Write(fTensorNames[0]);
     buf.Write(fTensorNames[1]);
@@ -1487,7 +1363,20 @@ void TPZAnalysis::Read(TPZStream &buf, void *context){
     buf.Read(&fStep);
     buf.Read(&fNthreadsError);
     fStructMatrix = TPZAutoPointerDynamicCast<TPZStructMatrix>(TPZPersistenceManager::GetAutoPointer(&buf));
-    fRenumber = TPZAutoPointerDynamicCast<TPZRenumbering>(TPZPersistenceManager::GetAutoPointer(&buf));
+    int64_t renumberingMarker;
+    buf.Read(&renumberingMarker);
+    if (renumberingMarker != renumberingStreamMarker) {
+        throw std::runtime_error(
+            "TPZAnalysis::Read: legacy renumbering-object archives are unsupported; "
+            "recreate the analysis with a RenumType scheme.");
+    }
+    int renumberingType;
+    buf.Read(&renumberingType);
+    if (renumberingType < static_cast<int>(RenumType::ENone) ||
+        renumberingType > static_cast<int>(RenumType::EBoostCuthillMcKeeCompressed)) {
+        throw std::runtime_error("TPZAnalysis::Read: invalid renumbering scheme.");
+    }
+    fRenumType = static_cast<RenumType>(renumberingType);
     fTable.Read(buf,context);
     buf.Read(fTensorNames[0]);
     buf.Read(fTensorNames[1]);

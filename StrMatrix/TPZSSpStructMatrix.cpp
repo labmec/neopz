@@ -62,18 +62,13 @@ TPZMatrix<TVar> * TPZSSpStructMatrix<TVar,TPar>::SetupMatrixData(TPZStack<int64_
     const int64_t neq = this->fEquationFilter.NActiveEquations();
     TPZSYsmpMatrix<TVar> * mat = NewSparseMatrix(neq);
     
-    /**Creates a element graph*/
-    TPZRenumbering graph;
-    graph.SetElementsNodes(elgraphindex.NElements() -1
-                           ,this->fMesh->NIndependentConnects());
-    
     TPZManVector<int64_t> nodegraph;
     TPZManVector<int64_t> nodegraphindex;
     /**
      *converts an element graph structure into a node graph structure
      *those vectors have size ZERO !!!
      */
-    graph.ConvertGraph(elgraph,elgraphindex,nodegraph,nodegraphindex);
+    TPZRenumbering::ConvertGraph(this->fMesh->NIndependentConnects(), elgraph,elgraphindex,nodegraph,nodegraphindex);
     /**vector sizes*/
     const int64_t nblock = nodegraphindex.NElements()-1;
     // number of values in the sparse matrix

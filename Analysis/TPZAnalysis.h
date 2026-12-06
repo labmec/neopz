@@ -13,7 +13,8 @@
 #include "pzmatrix.h"         // for TPZFMatrix, TPZMatrix
 #include "TPZSolutionMatrix.h"// for TPZSolutionMatrix
 #include "pzreal.h"           // for STATE, REAL
-#include "TPZRenumbering.h"    // for TPZRenumbering
+#include "TPZRenumbering.h"    // for RenumType
+#include "TPZSavable.h"
 #include "TPZStructMatrix.h"      // for TPZStructMatrix
 #include "pzvec.h"            // for TPZVec
 #include "tpzautopointer.h"   // for TPZAutoPointer
@@ -43,15 +44,6 @@ namespace Precond{
     return "ERROR";
   }
 }
-
-//! Available options for renumbering equations
-enum class RenumType {ENone, ///< No renumbering scheme
-                      EDefault, ///< Default value (depends on NeoPZ settings. Metis or Sloan)
-                      ESloan,///< Sloan renumbering
-                      ECutHillMcKee,///< Traditional CutHill McKee
-                      ECutHillMcKeeFast,///< CutHill McKee iterating on neighbours just once (instead of twice)
-                      EMetis///< Metis (depnds on external package)
-};
 
 /**
  * @ingroup analysis
@@ -84,7 +76,7 @@ protected:
 	/** @brief Structural matrix */
 	TPZAutoPointer<TPZStructMatrix>  fStructMatrix{nullptr};	
 	/** @brief Renumbering scheme */
-	TPZAutoPointer<TPZRenumbering> fRenumber{nullptr};	
+	RenumType fRenumType{RenumType::EDefault};
 	/** @brief Datastructure which defines postprocessing for one dimensional meshes */
 	class TTablePostProcess : public TPZSavable {
   public :
@@ -116,8 +108,6 @@ protected:
   /** @brief Create an TPZAnalysis object from one mesh auto pointer object */
   TPZAnalysis(TPZAutoPointer<TPZCompMesh> mesh, const RenumType& renumtype = RenumType::EDefault, std::ostream &out = std::cout);
     	
-  void CreateRenumberObject(const RenumType& renumtype);
-    
   /** @} */
   /** @brief Destructor: deletes all protected dynamic allocated objects */
 	virtual ~TPZAnalysis(void);
@@ -185,13 +175,15 @@ protected:
   /** @{ */
 	/** @brief Returns the pointer to the computational mesh */
 	TPZCompMesh *Mesh()const { return fCompMesh;}
-  /** @brief Set the computational mesh of the analysis. */
+  /**
+   * @brief Set the computational mesh and optionally apply renumbering.
+   * ENone skips renumbering for this call while retaining the selected scheme.
+   * EDefault applies the selected scheme; any other value selects and applies it.
+   */
 	virtual void SetCompMesh(TPZCompMesh * mesh, RenumType mustOptimizeBandwidth);
-  /// Change the renumbering scheme
-  void SetRenumber(TPZAutoPointer<TPZRenumbering> renumber)
-  {
-    fRenumber = renumber;
-  }
+  /// Select the scheme for subsequent OptimizeBandwidth/SetCompMesh calls.
+  void SetRenumbering(RenumType type) { fRenumType = type; }
+  RenumType GetRenumbering() const { return fRenumType; }
   inline TPZSolver * Solver() {return fSolver;}
 	/** @brief Set solver matrix */
 	virtual void SetSolver(const TPZSolver &solver) = 0;

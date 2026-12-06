@@ -9,7 +9,7 @@
 #include "tpzdohrprecond.h"
 #include "tpznodesetcompute.h"
 #include "TPZRenumbering.h"
-#include "pzmetis.h"
+#include "TPZGraphPartitioner.h"
 
 #include "pzskylstrmatrix.h"
 #include "pzmatred.h"
@@ -20,8 +20,6 @@
 #include "pzsubcmesh.h"
 #include "pzintel.h"
 
-#include "TPZBoostGraph.h"
-#include "pzsloan.h"
 #include "pzvisualmatrix.h"
 #include "TPZRefPatternTools.h"
 #include "tpzverysparsematrix.h"
@@ -140,14 +138,11 @@ TPZMatrix<TVar> * TPZDohrStructMatrix<TVar,TPar>::Create()
 		this->fMesh->ComputeElGraph(elgraph,elgraphindex);
 		int nel = elgraphindex.NElements()-1;
 #ifdef USING_BOOST
-		TPZBoostGraph boost(nel,nindep);
-		boost.setGType(TPZBoostGraph::KMC);
-		boost.SetElementGraph(elgraph, elgraphindex);
-		boost.CompressedResequence(perm, iperm);
+        TPZRenumbering::Resequence(nindep, elgraph, elgraphindex, perm, iperm,
+                                  RenumType::EBoostCuthillMcKeeCompressed);
 #else
-		TPZSloan sloan(nel,nindep);
-		sloan.SetElementGraph(elgraph, elgraphindex);
-		sloan.Resequence(perm, iperm);
+        TPZRenumbering::Resequence(nindep, elgraph, elgraphindex, perm, iperm,
+                                  RenumType::ELegacySloan);
 #endif
 		this->fMesh->Permute(perm);
 	}
@@ -170,14 +165,11 @@ TPZMatrix<TVar> * TPZDohrStructMatrix<TVar,TPar>::Create()
 		submesh->ComputeElGraph(elgraph,elgraphindex);
 		int64_t nel = elgraphindex.NElements()-1;
 #ifdef USING_BOOST
-		TPZBoostGraph boost(nel,nindep);
-		boost.setGType(TPZBoostGraph::KMC);
-		boost.SetElementGraph(elgraph, elgraphindex);
-		boost.CompressedResequence(perm, iperm);
+        TPZRenumbering::Resequence(nindep, elgraph, elgraphindex, perm, iperm,
+                                  RenumType::EBoostCuthillMcKeeCompressed);
 #else
-		TPZSloan sloan(nel,nindep);
-		sloan.SetElementGraph(elgraph, elgraphindex);
-		sloan.Resequence(perm, iperm);
+        TPZRenumbering::Resequence(nindep, elgraph, elgraphindex, perm, iperm,
+                                  RenumType::ELegacySloan);
 #endif
 		
 		submesh->Permute(perm);
@@ -780,21 +772,18 @@ void  TPZDohrStructMatrix<TVar,TPar>::IdentifyCornerNodes()
     }
     nel = expelementgraphindex.NElements()-1;
     //	nel = elementgraphindex.NElements()-1;
-    TPZRenumbering renum(nel,nindep);
-    renum.SetElementGraph(expelementgraph, expelementgraphindex);
 #ifdef PZ_LOG
     {
         std::stringstream sout;
-        renum.Print(expelementgraph, expelementgraphindex,"Expanded graph",sout);
+        TPZRenumbering::Print(expelementgraph, expelementgraphindex,"Expanded graph",sout);
 		if (logger.isDebugEnabled())
 		{
 			LOGPZ_DEBUG(logger, sout.str())
 		}
     }
 #endif
-    //	renum.SetElementGraph(elementgraph, elementgraphindex);
     std::set<int> othercornereqs;
-    renum.CornerEqs(3,nelprev,cornerconnseq,othercornereqs);
+    TPZRenumbering::CornerEqs(nindep, expelementgraph, expelementgraphindex, 3,nelprev,cornerconnseq,othercornereqs);
 #ifdef PZ_LOG
     if (logger.isDebugEnabled())
     {
@@ -1142,12 +1131,10 @@ void  TPZDohrStructMatrix<TVar,TPar>::SubStructure(int nsub )
     int meshdim = this->fMesh->Dimension();
     int64_t nnodes = this->fMesh->NIndependentConnects();
     
-    TPZMetis metis(nel,nnodes);
     TPZStack<int64_t> elgraph,elgraphindex;
     this->fMesh->ComputeElGraph(elgraph,elgraphindex);
-    metis.SetElementGraph(elgraph, elgraphindex);
     TPZManVector<int> domain_index(nel,-1);
-    metis.Subdivide(nsub, domain_index);
+    TPZGraphPartitioner::Partition(nsub, nnodes, elgraph, elgraphindex, domain_index);
     CorrectNeighbourDomainIndex(this->fMesh, domain_index);
 #ifdef PZDEBUG
     {

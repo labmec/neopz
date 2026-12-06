@@ -1844,11 +1844,7 @@ void  TPZCompMesh::GetNodeToElGraph(TPZVec<int64_t> &nodtoelgraph, TPZVec<int64_
 	//   cout << endl;
 	//  }
 	
-	TPZRenumbering renum(elgraphindex.NElements() -1 ,NIndependentConnects());
-	renum.SetElementGraph(elgraph,elgraphindex);
-	renum.NodeToElGraph(elgraph,elgraphindex,nodtoelgraph, nodtoelgraphindex);
-	/*   TPZRenumbering *re = &renum; */
-	/*   re->Print(nodtoelgraph, nodtoelgraphindex , "Grapho de n� para elementos "); */
+	TPZRenumbering::NodeToElGraph(NIndependentConnects(), elgraph, elgraphindex, nodtoelgraph, nodtoelgraphindex);
 	
 	
 }
@@ -2154,8 +2150,7 @@ void TPZCompMesh::ComputeFillIn(int64_t resolution, TPZFMatrix<REAL> &fillin){
 	
 	TPZStack<int64_t> graphelindex, graphel, graphnodeindex, graphnode;
 	this->ComputeElGraph(graphel,graphelindex);
-	TPZRenumbering renum(fElementVec.NElements(),fConnectVec.NElements());
-	renum.ConvertGraph(graphel,graphelindex,graphnode,graphnodeindex);
+	TPZRenumbering::ConvertGraph(NIndependentConnects(), graphel,graphelindex,graphnode,graphnodeindex);
 	std::map<int64_t,TPZConnect *> seqtoconnect;
 	int ic,ncon = fConnectVec.NElements();
 	for(ic=0; ic<ncon; ic++) {
