@@ -202,6 +202,16 @@ if(USING_MUMPS AND NOT USING_METIS)
     set(USING_METIS ON CACHE BOOL "Whether the METIS library will be linked in" FORCE)
 endif()
 if(USING_METIS)
+    if(USING_MUMPS AND MUMPS_metis)
+        if(NOT TARGET metis::metis)
+            message(FATAL_ERROR "MUMPS requires its configured metis::metis target")
+        endif()
+        # EnableMetis reuses MUMPS's METIS target and puts its headers first.
+        # Imported includes otherwise become -isystem paths, which Clang
+        # searches after Homebrew's -I paths even when BEFORE is requested.
+        set_property(TARGET pz PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
+        message(STATUS "[NeoPZ] Selecting the METIS headers and library supplied by MUMPS")
+    endif()
     include(cmake/EnableMetis.cmake)
     enable_metis(pz)
 endif()
