@@ -9,6 +9,8 @@ set(headers
     bicg.h
     bicgstab.h
     cg.h
+    cgcomputecondition.h
+    cgconditionestimate.h
     cgbet.h
     cgs.h
     cheby.h
