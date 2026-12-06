@@ -670,8 +670,8 @@ public:
 	
 	/**
 	 * @brief Permute the sequence number of the connect objects
-	 * It is a permute gather operation
-	 * @param permute vector of elements to permute
+	 * @param permute Maps each old connect sequence number to its new sequence number.
+	 * Blocks beyond the permutation size retain their sequence numbers.
 	 */
 	void Permute(TPZVec<int64_t> &permute);
     

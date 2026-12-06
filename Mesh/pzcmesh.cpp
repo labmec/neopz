@@ -1415,7 +1415,7 @@ void TPZCompMesh::RemakeAllInterfaceElements(){
 #endif
 
 /**ExpandSolution must be called before calling this*/
-// it is a gather permutation
+// Maps old sequence numbers to new sequence numbers.
 void TPZCompMesh::Permute(TPZVec<int64_t> &permute) {
 
   try {
@@ -1471,7 +1471,10 @@ void TPZCompMesh::PermuteInternal(TPZFMatrix<TVar> &sol,TPZVec<int64_t> &permute
 			} else {
 				newpos = fBlock.Position(i);
 			}
-			for (j=0;j<fSolutionBlock.Size(i);j++) sol.PutVal(newpos+j,0,newsol(oldpos+j,0));
+			for (int64_t column = 0; column < sol.Cols(); column++) {
+				for (j=0;j<fSolutionBlock.Size(i);j++)
+					sol.PutVal(newpos+j,column,newsol(oldpos+j,column));
+			}
 		}    //a sol. inicial esta em newsol
 	}
 	
