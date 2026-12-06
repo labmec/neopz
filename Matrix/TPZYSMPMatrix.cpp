@@ -693,7 +693,6 @@ void TPZFYsmpMatrix<TVar>::Print(const char *title, ostream &out ,const MatrixOu
 
 template<class TVar>
 void TPZFYsmpMatrix<TVar>::ComputeDiagonal() {
-	if(fDiag.size()) return;
 	int64_t rows = this->Rows();
 	fDiag.resize(rows);
 	for(int64_t ir=0; ir<rows; ir++) {

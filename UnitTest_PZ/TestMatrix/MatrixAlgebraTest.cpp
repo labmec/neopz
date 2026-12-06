@@ -24,6 +24,26 @@ void SparseBlockDiagInverse();
 template<class TVar>
 void SparseBlockColorInverse();
 
+TEST_CASE("Sparse diagonal refresh follows numerical updates", "[matrix_tests][sparse]") {
+  TPZFYsmpMatrix<STATE> matrix(2,2);
+  TPZVec<int64_t> ia = {0,1,2}, ja = {0,1};
+  TPZVec<STATE> values = {2.,4.};
+  matrix.SetData(ia,ja,values);
+  for (const STATE scale : {STATE(2),STATE(3)}) {
+    matrix.PutVal(0,0,2.*scale);
+    matrix.PutVal(1,1,4.*scale);
+    matrix.ComputeDiagonal();
+    TPZFMatrix<STATE> rhs(2,1), solution(2,1,0.), scratch;
+    rhs(0,0) = 6.*scale;
+    rhs(1,0) = 20.*scale;
+    int64_t iterations = 1;
+    REAL tolerance = 1.e-12;
+    matrix.SolveSOR(iterations,rhs,solution,nullptr,scratch,1.,tolerance,0,1);
+    REQUIRE(std::abs(solution(0,0)-3.) < 1.e-12);
+    REQUIRE(std::abs(solution(1,0)-5.) < 1.e-12);
+  }
+}
+
 TEMPLATE_PRODUCT_TEST_CASE("Inverse","[matrix_tests]",
                            (
                              TPZFMatrix,
