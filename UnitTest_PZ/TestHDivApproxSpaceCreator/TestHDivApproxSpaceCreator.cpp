@@ -184,7 +184,7 @@ TEST_CASE("HDiv Approx Space Creator", "[hdiv_linear_solution_representation]")
 #ifdef TESTALL
                         HybridizationType hType = GENERATE(HybridizationType::ENone, HybridizationType::EStandard, HybridizationType::ESemiHybrid);
 #else
-                        HybridizationType hType = GENERATE(HybridizationType::ENone);
+                        HybridizationType hType = GENERATE(HybridizationType::ENone, HybridizationType::ESemiHybrid);
 #endif
                         SECTION("Hybridization type: " + std::string(HybridizationTypeToChar(hType))) {
                             bool isRBSpaces = GENERATE(false, true);
@@ -208,6 +208,7 @@ TEST_CASE("HDiv Approx Space Creator", "[hdiv_linear_solution_representation]")
                                         bool skipadapt = isRef && (sType == HDivFamily::EHDivConstant || sType == HDivFamily::EHDivOptimized) && (mType == MMeshType::EPrismatic || mType == MMeshType::EHexahedral || mType == MMeshType::ETetrahedral) && hType == HybridizationType::ENone;
                                         skipadapt = false;
                                         bool isMHM = false;
+                                        // Semi-hybridization is tested only without adaptive refinement.
                                         bool skipsemi1 = (isRef && hType == HybridizationType::ESemiHybrid);
                                         bool skipsemi2 = sType != HDivFamily::EHDivConstant && sType != HDivFamily::EHDivOptimized && hType == HybridizationType::ESemiHybrid;
                                         bool skipcondensed = (isCondensed && sType == HDivFamily::EHDivConstant);
@@ -230,6 +231,16 @@ TEST_CASE("HDiv Approx Space Creator", "[hdiv_linear_solution_representation]")
             }
         }
     }
+}
+
+// Exercise standard hybrid grouping separately from the default test matrix.
+TEST_CASE("HDiv hybrid element grouping and condensation", "[hdiv_grouping_condensation]")
+{
+    const auto mesh = GENERATE(MMeshType::ETriangular, MMeshType::EQuadrilateral);
+    const bool rigidBodySpaces = GENERATE(false, true);
+    TestHdivApproxSpaceCreator(HDivFamily::EHDivStandard, ProblemType::EDarcy,
+                              1, rigidBodySpaces, mesh, 0, true,
+                              HybridizationType::EStandard, false, false);
 }
 
 #else

@@ -8,9 +8,15 @@
 #include "TPZNullMaterial.h"
 #include "pzintel.h"
 #include "TPZMultiphysicsCompMesh.h"
-#include "pzelementgroup.h"
-#include "pzcondensedcompel.h"
 #include "TPZCompMeshTools.h"
+#include "TPZAlgebraicInterface.h"
+#include "TPZCompElHDivDuplConnectsBound.h"
+#include "pzshapelinear.h"
+#include "pzshapetriang.h"
+#include "pzshapequad.h"
+#include "pzelementgroup.h"
+#include <fstream>
+#include "pzlog.h"
 
 #ifdef LOG4CXX
 static LoggerPtr logger(Logger::getLogger("H1ApproxCreator"));
@@ -18,6 +24,27 @@ static LoggerPtr logger(Logger::getLogger("H1ApproxCreator"));
 
 TPZH1ApproxCreator::TPZH1ApproxCreator(TPZGeoMesh * gmesh): TPZApproxCreator(gmesh){
 
+}
+
+void TPZH1ApproxCreator::AddHybridizationGeoElements() {
+    switch (fHybridType) {
+        case HybridizationType::ENone:
+            break;
+        case HybridizationType::EStandard:
+            AddFirstLayerHybridizationGeoElements();
+            break;
+        case HybridizationType::EStandardSquared:
+            AddFirstLayerHybridizationGeoElements();
+            AddHybridSquareGeoElements();
+            break;
+        case HybridizationType::ESemiHybrid:
+            AddFirstLayerHybridizationGeoElements();
+            SHAddGeoElements();
+            break;
+        default:
+            DebugStop();
+            break;
+    }
 }
 
 void TPZH1ApproxCreator::CheckSetupConsistency(){
@@ -135,14 +162,41 @@ void TPZH1ApproxCreator::CreateAtomicMeshes(TPZVec<TPZCompMesh *> &meshvec) {
 }
 
 
-TPZMultiphysicsCompMesh * TPZH1ApproxCreator::CreateApproximationSpace(){
+TPZMultiphysicsCompMesh *TPZH1ApproxCreator::CreateApproximationSpace() {
+    const bool semiHybrid = fHybridType == HybridizationType::ESemiHybrid;
+    fLowOrderFluxHybridized = false;
 
     TPZManVector<TPZCompMesh *,10> meshvec;
     CreateAtomicMeshes(meshvec);
+    auto *cmesh = CreateMultiphysicsSpace(meshvec);
 
-    TPZMultiphysicsCompMesh *cmeshmulti = CreateMultiphysicsSpace(meshvec);
+    if (!semiHybrid && fShouldCondense) {
+        GroupAndCondenseElements(cmesh);
+    }
+    cmesh->InitializeBlock();
+    cmesh->ComputeNodElCon();
 
-    return cmeshmulti;
+    if (semiHybrid) {
+        if (fProbType == ProblemType::EDarcy) {
+            if (fShouldHybridizeLowOrderFluxes) {
+                HybridizeDarcyLowOrderFluxes(*cmesh);
+                fLowOrderFluxHybridized = true;
+            }
+        } else {
+            CtoMFCel fluxPairs;
+            const int64_t fluxMatId = fHybridizationData.fLagrangeData[0].fLagrangeMatId;
+            ComputeOrthogonalizingRestraints(*cmesh, fluxPairs, fluxMatId, SemiHybridSpace::H1);
+            if (fShouldHybridizeLowOrderFluxes) {
+                HybridizeLowOrderFluxes(*cmesh, fluxPairs);
+                fLowOrderFluxHybridized = true;
+            }
+        }
+        if (fShouldCondense) {
+            GroupAndCondenseElements(cmesh);
+        }
+    }
+
+    return cmesh;
 }
 
 TPZCompMesh * TPZH1ApproxCreator::CreateClassicH1ApproximationSpace() {
@@ -223,12 +277,6 @@ TPZMultiphysicsCompMesh * TPZH1ApproxCreator::CreateMultiphysicsSpace(TPZManVect
     //   std::ofstream out("cmesh.txt");
     //   cmesh->Print(out);
     // }
-    if(fShouldCondense)
-        GroupAndCondenseElements(cmesh);
-
-    cmesh->InitializeBlock();
-    cmesh->ComputeNodElCon();
-
     return cmesh;
 }
 
@@ -286,11 +334,9 @@ TPZCompMesh *TPZH1ApproxCreator::CreateL2Space()
     }
 
     int lagMult1 = EL2, lagMult2 = EDelayDec;
-    if(fShouldCondense && !fIsRBSpaces){
+    // Semi-hybrid spaces keep the initial levels used before flux hybridization.
+    if (fShouldCondense && !fIsRBSpaces && fHybridType != HybridizationType::ESemiHybrid) {
         lagMult2 = EAvSol;
-        if(fHybridType == HybridizationType::ENone) {
-            lagMult1 = lagMult2 =  0;
-        }
     }
 
     int nrigidconnects = 1;
@@ -683,10 +729,55 @@ TPZCompMesh *TPZH1ApproxCreator::CreateBoundaryHDivSpace()
     // This should be a data of Approx Creator
     hdivmesh->ApproxSpace().SetHDivFamily(HDivFamily::EHDivConstant);
     // hdivmesh->ApproxSpace().SetHDivFamily(HDivFamily::EHDivStandard);
-    hdivmesh->ApproxSpace().SetAllCreateFunctionsHDiv(fGeoMesh->Dimension());
+    const bool semiDarcy = fProbType == ProblemType::EDarcy && fHybridType == HybridizationType::ESemiHybrid;
+    if (semiDarcy) {
+        hdivmesh->ApproxSpace().SetAllCreateFunctionsHDivDuplConnects(fGeoMesh->Dimension());
+    } else {
+        hdivmesh->ApproxSpace().SetAllCreateFunctionsHDiv(fGeoMesh->Dimension());
+    }
     hdivmesh->ApproxSpace().CreateDisconnectedElements(true);
     hdivmesh->SetDefaultOrder(fDefaultPOrder);
     hdivmesh->AutoBuild();
+    if (semiDarcy) {
+        std::map<int64_t, int64_t> duplicated;
+        auto activateBound = [&](auto *element) {
+            if (!element) DebugStop();
+            element->ActiveDuplConnects(duplicated);
+        };
+        auto activate = [&](TPZCompEl *element) {
+            switch (element->Reference()->Type()) {
+                case EOned:
+                    activateBound(dynamic_cast<TPZCompElHDivDuplConnectsBound<pzshape::TPZShapeLinear> *>(element));
+                    break;
+                case ETriangle:
+                    activateBound(dynamic_cast<TPZCompElHDivDuplConnectsBound<pzshape::TPZShapeTriang> *>(element));
+                    break;
+                case EQuadrilateral:
+                    activateBound(dynamic_cast<TPZCompElHDivDuplConnectsBound<pzshape::TPZShapeQuad> *>(element));
+                    break;
+                default:
+                    DebugStop();
+            }
+        };
+        hdivmesh->LoadReferences();
+        for (auto *element : hdivmesh->ElementVec()) {
+            if (!element || element->Reference()->MaterialId() != lagrangematid) continue;
+            TPZGeoElSide side(element->Reference());
+            const auto paired = side.Neighbour().HasNeighbour(lagrangematid);
+            if (!paired || side.Element()->Index() >= paired.Element()->Index()) continue;
+            auto *neighbour = paired.Element()->Reference();
+            if (!neighbour) DebugStop();
+            activate(element);
+            activate(neighbour);
+            // The element basis already separates constant and zero-mean fluxes.
+            neighbour->SetConnectIndex(1, element->ConnectIndex(1));
+            if (!fShouldHybridizeLowOrderFluxes) {
+                neighbour->SetConnectIndex(0, element->ConnectIndex(0));
+            }
+        }
+        hdivmesh->InitializeBlock();
+        hdivmesh->CleanUpUnconnectedNodes();
+    }
     int64_t nconnects = hdivmesh->NConnects();
     for (int ic=0; ic<nconnects; ic++) {
         hdivmesh->ConnectVec()[ic].SetLagrangeMultiplier(lagMult);
@@ -738,162 +829,389 @@ void TPZH1ApproxCreator::GroupAndCondenseElements(TPZMultiphysicsCompMesh *mcmes
     CondenseElements(mcmesh);
 }
 
-/// Put elements in element groups
+/// Select the formulation policy without changing the configured hybridization type.
 void TPZH1ApproxCreator::GroupElements(TPZMultiphysicsCompMesh *mcmesh) {
-    if(mcmesh->GetSolType()==ESolType::EComplex){
-        //we dont create condensed complex elements yet
-        DebugStop();
+    if (fHybridType == HybridizationType::ENone) {
+        TPZVec<int64_t> groups(mcmesh->NElements(), -1);
+        CreateElementGroups(mcmesh, groups);
+        return;
     }
-    /// same procedure as hybridize hdiv
-    int64_t nel = mcmesh->NElements();
-    TPZVec<int64_t> groupnumber(nel,-1);
-    /// compute a groupnumber associated with each element
-    if(fHybridType == HybridizationType::EStandard || fHybridType == HybridizationType::EStandardSquared || fHybridType == HybridizationType::ESemiHybrid)
-        AssociateElements(mcmesh, groupnumber);
-
-    std::map<int64_t, TPZElementGroup *> groupmap;
-    //    std::cout << "Groups of connects " << groupindex << std::endl;
-    for (int64_t el = 0; el<nel; el++) {
-        int64_t groupnum = groupnumber[el];
-        if(groupnum == -1) {
-            continue;
-        }
-        auto iter = groupmap.find(groupnum);
-        if (groupmap.find(groupnum) == groupmap.end()) {
-            int64_t index;
-            TPZElementGroup *elgr = new TPZElementGroup(*mcmesh);
-            groupmap[groupnum] = elgr;
-            elgr->AddElement(mcmesh->Element(el));
-        }
-        else
-        {
-            iter->second->AddElement(mcmesh->Element(el));
-        }
+    const auto policy = (fHybridType == HybridizationType::EStandardSquared)
+        ? GroupingPolicy::IncludeFirstLayerFlux : GroupingPolicy::VolumeConnects;
+    GroupElementsWithPolicy(mcmesh, policy);
+    if (fHybridType == HybridizationType::ESemiHybrid) {
+        SHAddToGroups(mcmesh);
     }
-
 }
 
-/// Create condensed elements around group elements
-/// this method will adjust the connect count of DOF's that should not be condensed
+void TPZH1ApproxCreator::GroupElementsWithPolicy(TPZMultiphysicsCompMesh *mcmesh,
+                                                GroupingPolicy policy) {
+    TPZVec<int64_t> groups;
+    std::set<int> interfaces;
+    if (policy == GroupingPolicy::IncludeFirstLayerFlux) {
+        interfaces = {fHybridizationData.fLagrangeData[0].fLeftInterfaceMatId,
+                      fHybridizationData.fLagrangeData[0].fRightInterfaceMatId};
+    }
+    AssociateVolumeElements(mcmesh, groups, policy, interfaces);
+    CreateElementGroups(mcmesh, groups);
+}
+
 void TPZH1ApproxCreator::CondenseElements(TPZMultiphysicsCompMesh *mcmesh) {
-    mcmesh->ComputeNodElCon();
-    if(fHybridType == HybridizationType::EStandard)
-    {
-        bool rgb = RigidBodySpaces();
-        int lagCTEspace2 = EAvSol;
-        int64_t nconnects = mcmesh->NConnects();
-        for (int64_t ic = 0; ic<nconnects; ic++) {
-            TPZConnect &c = mcmesh->ConnectVec()[ic];
-            if(c.LagrangeMultiplier() == lagCTEspace2) c.IncrementElConnected();
-        }
+    CondensationOptions options;
+    // Before low-order flux hybridization, semi-hybrid meshes retain their rigid-body modes.
+    if (fHybridType == HybridizationType::EStandard ||
+        (fHybridType == HybridizationType::ESemiHybrid && !fLowOrderFluxHybridized)) {
+        options.protection = ConnectProtection::ExactLagrangeLevel;
+        options.lagrangeLevel = EAvSol;
     }
-    int64_t nel = mcmesh->NElements();
-    for (int64_t el = 0; el < nel; el++) {
-        TPZCompEl *cel = mcmesh->Element(el);
-        TPZElementGroup *elgr = dynamic_cast<TPZElementGroup *> (cel);
-        if (elgr) {
-            TPZCondensedCompEl *cond = new TPZCondensedCompElT<STATE>(elgr);
-            cond->SetKeepMatrix(false);
-        }
-    }
+    CondenseElementsWithOptions(mcmesh, options);
+}
+
+void TPZH1ApproxCreator::CondenseElementsWithOptions(TPZMultiphysicsCompMesh *mcmesh,
+                                                   const CondensationOptions &options) {
+    CondenseMeshElements(mcmesh, options);
     mcmesh->InitializeBlock();
     mcmesh->ComputeNodElCon();
-
 }
 
+void TPZH1ApproxCreator::AssociateElements(TPZCompMesh *cmesh, TPZVec<int64_t> &groups) {
+    const auto policy = (fHybridType == HybridizationType::EStandardSquared ||
+                         fHybridType == HybridizationType::ESemiHybrid)
+        ? GroupingPolicy::IncludeFirstLayerFlux : GroupingPolicy::VolumeConnects;
+    std::set<int> interfaces;
+    if (policy == GroupingPolicy::IncludeFirstLayerFlux) {
+        interfaces = {fHybridizationData.fLagrangeData[0].fLeftInterfaceMatId,
+                      fHybridizationData.fLagrangeData[0].fRightInterfaceMatId};
+    }
+    AssociateVolumeElements(cmesh, groups, policy, interfaces);
+}
 
-void TPZH1ApproxCreator::AssociateElements(TPZCompMesh *cmesh, TPZVec<int64_t> &elementgroup)
-{
-    int64_t nel = cmesh->NElements();
-    elementgroup.Resize(nel, -1);
-    elementgroup.Fill(-1);
-    int64_t nconnects = cmesh->NConnects();
-    TPZVec<int64_t> groupindex(nconnects, -1);
-    int dim = cmesh->Dimension();
-    //The group index of connects belonging to volumetric elements equals its index.
-    for (TPZCompEl *cel : cmesh->ElementVec()) {
-        if (!cel || !cel->Reference() || cel->Reference()->Dimension() != dim) {
-            continue;
-        }
-        elementgroup[cel->Index()] = cel->Index();
-        TPZStack<int64_t> connectlist;
-        cel->BuildConnectList(connectlist);
-        for (auto cindex : connectlist) {
-#ifdef PZDEBUG
-            if (groupindex[cindex] != -1) {
-                DebugStop();
-            }
-#endif
-            groupindex[cindex] = cel->Index();
+// ============================================================================
+// Methods specific to semi-hybrid approximations.
+// ============================================================================
+
+void TPZH1ApproxCreator::SHAddGeoElements() {
+  if(fHybridType != HybridizationType::ESemiHybrid) DebugStop();
+    if(0) {
+        std::cout << "Hybridization structure before hybrid square\n";
+        for(auto &it : fHybridizationData.fInterfaces) {
+            TPZHybridGeometry &hybridlarge = it.second;
+            std::cout << "lag " << it.first << " left " << hybridlarge.fLeft << " right " << hybridlarge.fRight << std::endl;
         }
     }
-
-//    std::cout << "group index 8 " << groupindex[8] << std::endl;
-    int numloops = 1;
-    if( (fHybridType == HybridizationType::EStandardSquared || fHybridType == HybridizationType::ESemiHybrid)) numloops = 2;
-    // this loop will associate a first layer of interface elements to the group
-    // this loop will associate the wrap elements with the group
-    // if HybridSquared the connects of interface elements with matid fLagrangeMatId will be added to the group
-    //    in the second pass :
-    //    incorporate the HDiv lagrange elements in the group
-    //    incorporate boundary HDiv elements
-    //    incorporate the interface elements to the pressure lagrange DOFs in the group
-    for (int iloop = 0; iloop < numloops; iloop++) for (TPZCompEl *cel : cmesh->ElementVec())
-        {
-            if (!cel || !cel->Reference()) {
-                continue;
-            }
-            TPZStack<int64_t> connectlist;
-            cel->BuildConnectList(connectlist);
-            int matid = cel->Reference()->MaterialId();
-            int64_t celindex = cel->Index();
-
-            TPZManVector<int> connectgroup(connectlist.size());
-            for(int i=0; i<connectlist.size(); i++) {
-                int64_t cindex = connectlist[i];
-                connectgroup[i] = groupindex[cindex];
-            }
-            int64_t groupfound = -1;
 #ifdef PZDEBUG
-            {
-                std::set<int64_t> groups;
-                for(auto cindex : connectlist) {
-                    if(groupindex[cindex] != -1) {
-                        groups.insert(groupindex[cindex]);
-                    }
-                }
-                if(groups.size() > 1) {
-                    std::cout << "the connects of element " << celindex << " belong to different groups\n";
-                    for(auto cindex : connectlist) std::cout << "cindex " << cindex << " group " << groupindex[cindex] << std::endl;
-                    {
-                        cmesh->ComputeNodElCon();
-                        std::ofstream out("cmesh.txt");
-                        cmesh->Print(out);
-                    }
-                    DebugStop();
-                }
-            }
+    std::set<int64_t> largeflux;
 #endif
-            for (auto cindex : connectlist) {
-                if (groupindex[cindex] != -1) {
-                    elementgroup[celindex] = groupindex[cindex];
-                    //two connects in the same element can't belong to different computational element groups,
-                    //but in interface elements, some connects might belong to a certain element group, while others might not be initialized.
-                    if(groupfound != -1 && groupfound != groupindex[cindex])
-                    {
-                        DebugStop();
-                    }
-                    groupfound = groupindex[cindex];
+
+
+    HybridizationData hybridsq;
+    int bchybridlevel = fHybridizationData.fHybridizeBCLevel;
+    for(auto &it : fHybridizationData.fInterfaces) {
+        TPZGeoEl *gelinterface = fGeoMesh->Element(it.first);
+        TPZGeoEl *gelwrap = fGeoMesh->Element(it.second.fLeft);
+        if(gelwrap->MaterialId() != fHybridizationData.fWrapMatId) DebugStop();
+        TPZGeoElSide wrapside(gelwrap);
+
+        bool hasLargeElementNeighbour = wrapside.HasLowerLevelNeighbour(fHybridizationData.fWrapMatId);
+        TPZGeoElSide wrapneighbour = wrapside.Neighbour().HasNeighbour(fHybridizationData.fWrapMatId);
+        TPZGeoElSide lagrangeneighbour = wrapside.HasNeighbour(fHybridizationData.fLagrangeData[0].fLagrangeMatId);
+        bool haswrapNeighbour = (wrapneighbour != wrapside);
+        bool hasbcNeighbour = wrapside.HasNeighbour(GetBCMatIds());
+        bool isLargeElement = false;
+        if(!haswrapNeighbour && !hasLargeElementNeighbour && !hasbcNeighbour) {
+            // we are in the case where there is no wrap neighbour, no large element neighbour and no bc neighbour, so we are the large element and we need to create the second interface and second lagrange elements
+            isLargeElement = true;
+        }
+        if(isLargeElement || hasLargeElementNeighbour) {
+          // We dont implement semi hybridization
+          std::cout << "Large element neighbour " << hasLargeElementNeighbour << " is large element " << isLargeElement << std::endl;
+          std::cout << "Semi hybridization is not implemented\n";
+          std::cout << "Element " << gelinterface->Index() << " interface material id " << gelinterface->MaterialId() << std::endl;
+          DebugStop();
+        }
+        // find the element configuration :
+        // - it is an equal level element
+        // - it is a small element linked to a large element
+        // - it is a large element
+        if(hasbcNeighbour) {
+          // we do not doubly hybridize boundary conditions
+          // copy the TPZHybrid object
+          TPZHybridGeometry bchybrid(it.second);
+          hybridsq.AddHybrid(it.first,bchybrid);
+          continue;
+        }
+        if(haswrapNeighbour) {
+          TPZManVector<int64_t> geoelem(5,-1);
+          geoelem[0] = gelwrap->Index();
+          geoelem[1] = gelinterface->Index();
+          int interfacematid = gelinterface->MaterialId();
+          int secondinterfacematid = 0;
+          // establish the second interface material id based on the first interface material id
+          int leftinterfaceid = fHybridizationData.fLagrangeData[0].fLeftInterfaceMatId;
+          int rightinterfaceid = fHybridizationData.fLagrangeData[0].fRightInterfaceMatId;
+
+          if(interfacematid == leftinterfaceid) {
+            secondinterfacematid = fHybridizationData.fLagrangeData[1].fLeftInterfaceMatId;
+          } else if(interfacematid == rightinterfaceid) {
+            secondinterfacematid = fHybridizationData.fLagrangeData[1].fRightInterfaceMatId;
+          } else {
+            DebugStop();
+          }
+          if(interfacematid == leftinterfaceid) {
+            // we are on the left interface, we need to create a lagrange element and use it as the lagrange neighbour
+            int nsides = gelinterface->NSides();
+            int LagrangeMatId = fHybridizationData.fLagrangeData[0].fLagrangeMatId;
+            auto newflux = gelinterface->CreateBCGeoEl(nsides-1,LagrangeMatId);
+            geoelem[2] = newflux->Index();
+            lagrangeneighbour = TPZGeoElSide(newflux);
+          } else {
+            // if we are on the right, we use the existing lagrange element as the lagrange neighbour
+              int64_t lagrangeindex = it.second.fRight;
+              auto gel = fGeoMesh->Element(lagrangeindex);
+              int lagrangematid = fHybridizationData.fLagrangeData[0].fLagrangeMatId;
+              if(gel->MaterialId() != lagrangematid) DebugStop();
+              lagrangeneighbour = TPZGeoElSide(gel);
+              if(!lagrangeneighbour) DebugStop();
+              geoelem[2] = lagrangeneighbour.Element()->Index();
+          }
+          TPZHybridGeometry hybr1(geoelem[1],geoelem[0],geoelem[2]);
+          /// we add the first hybrid element with the same interface id as the original one
+          hybridsq.AddHybrid(geoelem[1],hybr1);
+          continue;
+        }
+        if(hasLargeElementNeighbour) {
+          /// this case is not implemented. Call DebugStop to avoid silent errors
+          std::cout << "Large element neighbour " << hasLargeElementNeighbour << std::endl;
+          std::cout << "Semi hybridization is not implemented\n";
+          std::cout << "Element " << gelinterface->Index() << " interface material id " << gelinterface->MaterialId() << std::endl;
+          DebugStop();
+        }
+    }
+#ifdef PZDEBUG
+    {
+        // number of times an element appears in a position (only once)
+        std::set<int64_t> asleft, asright, aslagrange;
+        // number of times an element is referenced (max 2)
+        std::map<int64_t,int> numref;
+        int error = 0;
+        for(auto &it : hybridsq.fInterfaces) {
+            int64_t lag = it.first;
+            int64_t left = it.second.fLeft;
+            int64_t right = it.second.fRight;
+            bool leftlarge = largeflux.find(left) != largeflux.end();
+            bool rightlarge = largeflux.find(right) != largeflux.end();
+            if(!leftlarge && asleft.find(left) != asleft.end()) {
+                std::cout << "left " << left << " appears more than once\n";
+                error++;
+            }
+            if(rightlarge && asright.find(right) != asright.end()) {
+                TPZGeoEl *gel = fGeoMesh->Element(right);
+                int matid = gel->MaterialId();
+                int SecondLagrangeMatId = fHybridizationData.fLagrangeData[1].fLagrangeMatId;
+                if(matid != SecondLagrangeMatId) {
+                    std::cout << "right " << right << " appears more than once\n";
+                    error++;
                 }
             }
-            //Before this step, the connects that interface elements share with wrap elements, belong to an element group,
-            //While connects shared with lagrange elements, belongs to no group.
-            if((fHybridType == HybridizationType::EStandardSquared || fHybridType == HybridizationType::ESemiHybrid) && (matid == fHybridizationData.fLagrangeData[0].fLeftInterfaceMatId || matid == fHybridizationData.fLagrangeData[0].fRightInterfaceMatId))
-            {
-                for(auto cindex : connectlist)
-                {
-                    groupindex[cindex] = groupfound;
-                }
+            if(aslagrange.find(lag) != aslagrange.end()) {
+                std::cout << "lagrange " << lag << " appears more than once\n";
+                error++;
+            }
+            asleft.insert(left);
+            asright.insert(right);
+            aslagrange.insert(lag);
+            numref[left]++;
+            numref[right]++;
+            numref[lag]++;
+        }
+        for(auto &it : numref) {
+            bool islarge = largeflux.find(it.first) != largeflux.end();
+            if(!islarge && it.second > 2) {
+                std::cout << "element " << it.first << " appears more than twice\n";
+                error++;
             }
         }
+        if(error > 0) {
+            for(auto &it : hybridsq.fInterfaces) {
+                TPZHybridGeometry &hybridlarge = it.second;
+                std::cout << "lag " << it.first << " left " << hybridlarge.fLeft << " right " << hybridlarge.fRight << std::endl;
+            }
+            DebugStop();
+        }
+    }
+#endif
+#ifdef PZ_LOG
+            static TPZLogger semiHybridLogger("TPZH1ApproxCreator");
+            if(semiHybridLogger.isDebugEnabled())
+            {
+                std::stringstream out;
+                for(auto &it : hybridsq.fInterfaces) {
+                    TPZHybridGeometry &hybridlarge = it.second;
+                    out << "lag " << it.first << " left " << hybridlarge.fLeft << " right " << hybridlarge.fRight << std::endl;
+                }
+                LOGPZ_DEBUG(semiHybridLogger, out.str())
+            }
+#endif
+    fHybridizationData.fInterfaces = std::move(hybridsq.fInterfaces);
+}
+
+void TPZH1ApproxCreator::HybridizeDarcyLowOrderFluxes(TPZMultiphysicsCompMesh &mcmesh) {
+    mcmesh.LoadReferences();
+    const int fluxMatId = fHybridizationData.fLagrangeData[0].fLagrangeMatId;
+    const int64_t nel = mcmesh.NElements();
+    for (int64_t el = 0; el < nel; ++el) {
+        auto *flux = mcmesh.Element(el);
+        if (!flux || !flux->Reference() || flux->Reference()->MaterialId() != fluxMatId) continue;
+        TPZGeoElSide side(flux->Reference());
+        const auto paired = side.Neighbour().HasNeighbour(fluxMatId);
+        if (!paired || side.Element()->Index() >= paired.Element()->Index()) continue;
+        auto *neighbour = paired.Element()->Reference();
+        if (!neighbour || flux->NConnects() != 2 || neighbour->NConnects() != 2) DebugStop();
+        const int64_t multiplier = mcmesh.AllocateNewConnect(flux->Connect(0));
+        mcmesh.ConnectVec()[multiplier].SetLagrangeMultiplier(EFlux);
+        auto *left = new TPZAlgebraicInterface(mcmesh, nullptr);
+        left->SetConnectIndex(0, flux->ConnectIndex(0));
+        left->SetConnectIndex(1, multiplier);
+        auto *right = new TPZAlgebraicInterface(mcmesh, nullptr);
+        right->SetConnectIndex(0, neighbour->ConnectIndex(0));
+        right->SetConnectIndex(1, multiplier);
+        right->SetMultiplier(-1.);
+    }
+    mcmesh.ExpandSolution();
+    mcmesh.ComputeNodElCon();
+    mcmesh.CleanUpUnconnectedNodes();
+}
+
+void TPZH1ApproxCreator::SHAddToGroups(TPZMultiphysicsCompMesh *mcmesh) {
+  // verify that the lagrange elements do not share connects.
+  if (fProbType != ProblemType::EDarcy) {
+    std::map<int64_t,int> connectcount;
+    int64_t nel = mcmesh->NElements();
+    for(int64_t el = 0; el < nel; el++) {
+      TPZCompEl *cel = mcmesh->Element(el);
+      if(!cel) continue;
+      TPZGeoEl *gel = cel->Reference();
+      if(!gel) continue;
+      int LagrangeMatId = fHybridizationData.fLagrangeData[0].fLagrangeMatId;
+      if(gel->MaterialId() == LagrangeMatId) {
+        int nc = cel->NConnects();
+        for(int i = 0; i < nc; i++) {
+          int64_t connectindex = cel->ConnectIndex(i);
+          connectcount[connectindex]++;
+        }
+      }
+    }
+    for(const auto &pair : connectcount) {
+      if(pair.second > 1) {
+        std::cout << "Error: connect " << pair.first << " is shared by " << pair.second << " lagrange elements\n";
+        DebugStop();
+      }
+    }
+  }
+  // add the algebraic elements to the groups
+  TPZVec<int64_t> connectTOgroup(mcmesh->NConnects(), -1);
+  int64_t nel = mcmesh->NElements();
+  for(int64_t el = 0; el < nel; el++) {
+      TPZCompEl *cel = mcmesh->Element(el);
+      if(!cel) continue;
+      TPZElementGroup *group = dynamic_cast<TPZElementGroup *>(cel);
+      if(group) {
+        std::set<int64_t> groupconnects;
+        group->BuildConnectList(groupconnects);
+        for(auto i : groupconnects) {
+              int64_t connectindex = i;
+              if(connectTOgroup[connectindex] >= 0) {
+                  connectTOgroup[connectindex] = -2; // mark as invalid.
+              } else {
+                  connectTOgroup[connectindex] = group->Index();
+              }
+          }
+      }
+  }
+  if(fLowOrderFluxHybridized == false) {
+    return;
+  }
+  // put the lagrange elements in the group to which they belong
+  std::set<int> lagrangeids = this->GetBCMatIds();
+  int LagrangeMatId = fHybridizationData.fLagrangeData[0].fLagrangeMatId;
+  lagrangeids.insert(LagrangeMatId);
+  for(int64_t el = 0; el<nel; el++) {
+    TPZCompEl *cel = mcmesh->Element(el);
+    if(!cel) continue;
+    TPZGeoEl *gel = cel->Reference();
+    if(!gel) continue;
+    if(lagrangeids.find(gel->MaterialId()) != lagrangeids.end()) {
+      int nc = cel->NConnects();
+      int64_t groupindex = -1;
+      for(int i = 0; i < nc; i++) {
+        int64_t connectindex = cel->ConnectIndex(i);
+        int64_t groupid = connectTOgroup[connectindex];
+        if(groupid < 0) {
+          if (fProbType == ProblemType::EDarcy) continue; // shared high-order flux
+          std::cout << "Error: lagrange element " << cel->Index() << " has connect " << connectindex << " which does not belong to any group\n";
+          DebugStop();
+        }
+        if(groupindex < 0) {
+          groupindex = groupid;
+        } else if(groupindex != groupid) {
+          std::cout << "Error: lagrange element " << cel->Index() << " has connects belonging to different groups " << groupindex << " and " << groupid << std::endl;
+          DebugStop();
+        }
+      }
+      if(groupindex < 0) {
+        std::cout << "Error: lagrange element " << cel->Index() << " has no connects belonging to any group\n";
+        DebugStop();
+      }
+      TPZElementGroup *group = dynamic_cast<TPZElementGroup *>(mcmesh->Element(groupindex));
+      if(!group) DebugStop();
+      group->AddElement(cel);
+    }
+  }
+  if(0)
+  {
+    mcmesh->ComputeNodElCon();
+    std::ofstream out("cmesh_before_algebraic_group.txt");
+    mcmesh->Print(out);
+    out << "connect to group\n";
+    for(size_t i = 0; i < connectTOgroup.size(); i++) {
+      out << "connect " << i << " group " << connectTOgroup[i] << std::endl;
+    }
+  }
+  for(int64_t el = 0; el < nel; el++) {
+    TPZCompEl *cel = mcmesh->Element(el);
+    if(!cel) continue;
+    TPZAlgebraicInterface *alg = dynamic_cast<TPZAlgebraicInterface *>(cel);
+    if(alg) {
+      int64_t algGroupIndex = -1;
+      int nc = alg->NConnects();
+      for(int i = 0; i < nc; i++) {
+        int64_t connectindex = alg->ConnectIndex(i);
+        int64_t groupindex = connectTOgroup[connectindex];
+        if(groupindex < 0) continue;
+        if(algGroupIndex < 0) {
+          algGroupIndex = groupindex;
+        } else if(algGroupIndex != groupindex) {
+          std::cout << "Error: algebraic element " << cel->Index() << " has connects in different groups " << algGroupIndex << " and " << groupindex << std::endl;
+          DebugStop();
+        }
+      }
+      if(algGroupIndex < 0) {
+        std::cout << "Error: algebraic element " << cel->Index() << " has no connects in any group\n";
+        for(int i = 0; i < nc; i++) {
+          int64_t connectindex = alg->ConnectIndex(i);
+          std::cout << "connect " << connectindex << " group " << connectTOgroup[connectindex] << std::endl;
+        }
+        DebugStop();
+      }
+      TPZElementGroup *group = dynamic_cast<TPZElementGroup *>(mcmesh->Element(algGroupIndex));
+      if(!group) DebugStop();
+      group->AddElement(cel);
+    }
+  }
+  mcmesh->ComputeNodElCon();
+  if(0)
+   {
+    std::ofstream out("cmesh_after_group.txt");
+    mcmesh->Print(out);
+  }
 }

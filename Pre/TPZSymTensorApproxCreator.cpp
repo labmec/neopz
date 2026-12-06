@@ -146,7 +146,8 @@ TPZMultiphysicsCompMesh *TPZSymTensorApproxCreator::CreateApproximationSpace() {
     if(fHybridType == HybridizationType::ESemiHybrid) {
         const int64_t fluxmatid = GetMaterialIds().fTractionLow;
 
-        ComputeOrthogonalizingRestraints(*mfmesh, geltogel, fluxmatid);
+        // These traction traces are independent, as in the H1 formulation.
+        ComputeOrthogonalizingRestraints(*mfmesh, geltogel, fluxmatid, SemiHybridSpace::H1);
 //        std::cout << "orthogonalizing restraints computed\n";
         HybridizeLowOrderFluxes(*mfmesh, geltogel);
 //        std::cout << __FILE__ << " hybridized low order fluxes enabled\n";

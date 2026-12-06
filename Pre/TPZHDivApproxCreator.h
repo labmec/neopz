@@ -20,6 +20,9 @@ protected:
     
     /// A flag to control if the pressure dofs will be condensed (just for the artificial-compressibility iterative solver)
     bool fCondensePressure = false;
+
+    /// Hybridize the low-order fluxes in semi-hybrid elasticity spaces.
+    bool fShouldHybridizeLowOrderFluxes = true;
 public:
     
     /// Default constructor
@@ -41,6 +44,9 @@ public:
     /// Set Hybridization type
     virtual void SetHybridType(HybridizationType hybrid) override {
         ConfigureLagrangeData(hybrid);
+      if(hybrid == HybridizationType::ESemiHybrid && fProbType == ProblemType::EElastic) {
+        fHybridizationData.fLagrangeData.Resize(0);
+      }
         fHybridType = hybrid;
         fHybridizationData.SetProblemHybridHDiv(fProbType, fHybridType);
     }
@@ -48,7 +54,11 @@ public:
     /// Get/Set Problem type
     virtual void SetProbType(ProblemType prob) override {
         fProbType = prob;
-        fHybridizationData.SetProblemHybridHDiv(fProbType, fHybridType);
+        if (fHybridType == HybridizationType::ESemiHybrid) {
+            TPZHDivApproxCreator::SetHybridType(fHybridType);
+        } else {
+            fHybridizationData.SetProblemHybridHDiv(fProbType, fHybridType);
+        }
     }
     /// Driver function. Will create the atomic meshes (HDiv, L2, etc.) and an associate multiphysics mesh
     TPZMultiphysicsCompMesh *CreateApproximationSpace() override;
@@ -81,6 +91,10 @@ public:
         return fCondensePressure;
     }
 
+    /// Enable low-order flux hybridization in semi-hybrid elasticity spaces.
+    void SetShouldHybridizeLowOrderFluxes(bool value) { fShouldHybridizeLowOrderFluxes = value; }
+    const bool &ShouldHybridizeLowOrderFluxes() const { return fShouldHybridizeLowOrderFluxes; }
+
 protected:
 
 public:
@@ -91,6 +105,9 @@ protected:
     /// Groups the elements in data structure to be condensed
     /// @param mcmesh multiphysics compmesh with elements to be condensed
     void GroupAndCondenseElements(TPZMultiphysicsCompMesh *mcmesh) override;
+
+    /// Group and condense the semi-hybrid elements.
+    void SHGroupAndCondenseElements(TPZMultiphysicsCompMesh *mcmesh);
     
     
     /// Fix the side orient of neighboring elements to be +1
@@ -112,7 +129,7 @@ protected:
     
     /// Creates the multiphysics compmesh based on the vector of atomic meshes
     /// @param meshvector vector of atomic meshes. For instance HDiv and L2 for Darcy problem
-    TPZMultiphysicsCompMesh * CreateMultiphysicsSpace(const TPZVec<TPZCompMesh*> &meshvector);
+    virtual TPZMultiphysicsCompMesh * CreateMultiphysicsSpace(const TPZVec<TPZCompMesh*> &meshvector);
     
     /// Creates the rotation space for elasticity problems
     TPZCompMesh * CreateRotationSpace(const int pOrder, const int lagLevel);

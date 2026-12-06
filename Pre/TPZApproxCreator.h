@@ -37,9 +37,9 @@ struct TPZHybridGeometry {
 };
 /// @brief  structure that defines the lagrange multiplier material ids and and interface material ids for a hybridization
 struct TPZHybridLagrange {
-  int64_t fLagrangeMatId = -1;
-  int64_t fLeftInterfaceMatId = -1;
-  int64_t fRightInterfaceMatId = -1;
+  int fLagrangeMatId = -1;
+  int fLeftInterfaceMatId = -1;
+  int fRightInterfaceMatId = -1;
   REAL fLeftMultiplier = 0.;
   REAL fRightMultiplier = 0.;
   TPZHybridLagrange() = default;
@@ -257,8 +257,17 @@ protected:
     /// Configure the Lagrange multiplier and interface material ids for a hybridization type
     void ConfigureLagrangeData(HybridizationType hybrid);
 
-    /// Adds the geo els related to the hybridization
+    /// Build the first hybridization layer and add the second layer for EStandardSquared.
     virtual void AddHybridizationGeoElements();
+
+    /// Build first-layer wraps, interfaces, and Lagrange elements.
+    void AddFirstLayerHybridizationGeoElements();
+
+    /// Add first-layer wraps on eligible volume sides before creating interfaces.
+    void AddFirstLayerWrapGeoElements();
+
+    /// Add first-layer interfaces and Lagrange elements using the existing wraps.
+    void AddFirstLayerInterfaceGeoElements();
     
     /// Add geometric elements to represent squared hybridization
     virtual void AddHybridSquareGeoElements();
@@ -281,6 +290,37 @@ protected:
     /// Insert interface periferal material objects related to geometric objects created during hybridization
     virtual void InsertInterfaceMaterialObjects(TPZMultiphysicsCompMesh *mphys);
 
+    /// Ownership propagation used when associating elements with volume groups.
+    enum class GroupingPolicy { VolumeConnects, IncludeFirstLayerFlux };
+
+    enum class CondensationTarget { IndividualElements, ElementGroups };
+    enum class ConnectProtection { None, ExactLagrangeLevel, AtOrAboveLagrangeLevel };
+
+    /// Execution options; each formulation supplies its own Lagrange levels.
+    struct CondensationOptions {
+        CondensationTarget target = CondensationTarget::ElementGroups;
+        ConnectProtection protection = ConnectProtection::None;
+        int lagrangeLevel = -1;
+        bool keepMatrix = false;
+    };
+
+    /// Associate elements through volume-owned connects. For two-layer grouping,
+    /// propagate ownership through the supplied first-layer interface material ids.
+    /// Duplicated/shared volume connects require a formulation-specific association.
+    static void AssociateVolumeElements(TPZCompMesh *cmesh, TPZVec<int64_t> &elementgroup,
+                                       GroupingPolicy policy,
+                                       const std::set<int> &firstLayerInterfaceIds = {});
+
+    /// Construct groups from a completed element-to-group map (-1 leaves an element out).
+    static void CreateElementGroups(TPZMultiphysicsCompMesh *cmesh,
+                                    const TPZVec<int64_t> &elementgroup);
+
+    /// Condense individual elements or existing groups with explicit connect protection.
+    /// Group mode refreshes connect counts first; the caller handles final mesh cleanup.
+    /// Individual mode retains TPZCompMeshTools' threshold and cleanup semantics.
+    static void CondenseMeshElements(TPZMultiphysicsCompMesh *cmesh,
+                                     const CondensationOptions &options);
+
     /// Groups elements to be condensed
     virtual void GroupAndCondenseElements(TPZMultiphysicsCompMesh *mcmesh) = 0;
 
@@ -289,10 +329,14 @@ protected:
 
 public:
     typedef std::map<int64_t, int64_t> CtoMFCel;
-    /// @brief Compute the constraints to orthogonalize the restraints
-    // this function will compute restraints for all boundary flux connects
-    /// @param lagrangeMatId Material id of the boundary flux elements to restrain.
-    static void ComputeOrthogonalizingRestraints(TPZMultiphysicsCompMesh &mfmesh, CtoMFCel &geltogel, int64_t lagrangeMatId);
+    /// Select the trace convention used by semi-hybridization.
+    enum class SemiHybridSpace { H1, HDiv };
+
+    /// Decompose paired interior flux connects into low/high-order components.
+    /// Boundary fluxes remain unsplit in both modes. HDiv additionally propagates
+    /// the restraints and orientations to adjacent volume-side connects.
+    static void ComputeOrthogonalizingRestraints(TPZMultiphysicsCompMesh &mfmesh,
+        CtoMFCel &fluxPairs, int64_t fluxMatId, SemiHybridSpace space);
 
     /// Hybridize the low-order fluxes paired by ComputeOrthogonalizingRestraints.
     /// @param eltoel : on input represents the pairs of fluxes that will be (partially) hybridized
@@ -318,7 +362,7 @@ public:
 
     /// @brief Copy the restraint of a connect to another connect
         //// Method related to the Semi hybridization.
-    static void CopyRestraintConnect(TPZConnect &cfrom, TPZConnect &cto);
+    static void CopyRestraintConnect(TPZConnect &cfrom, TPZConnect &cto, REAL mult);
 
     /// @brief compute an equivalent B matrix
         //// Method related to the Semi hybridization.

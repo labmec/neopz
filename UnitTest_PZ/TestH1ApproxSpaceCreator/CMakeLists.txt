@@ -1,1 +1,2 @@
 add_unit_test(TestH1ApproxSpaceCreator TestH1ApproxSpaceCreator.cpp)
+add_unit_test(TestH1SemiHybridApproxCreator TestH1SemiHybridApproxCreator.cpp)

@@ -35,7 +35,8 @@ static const std::map<ProblemType, const char *> ProblemNames({{ProblemType::EEl
 
 static const std::map<HybridizationType, const char *> HybridNames({{HybridizationType::ENone, "None"},
                                                                     {HybridizationType::EStandard, "Standard"},
-                                                                    {HybridizationType::EStandardSquared, "StandardSquared"}});
+                                                                    {HybridizationType::EStandardSquared, "StandardSquared"},
+                                                                    {HybridizationType::ESemiHybrid, "SemiHybrid"}});
 #ifndef USE_MAIN
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators_all.hpp>
@@ -158,7 +159,7 @@ TEST_CASE("2D and 3D linear solution", "[h1_space_creator_test]")
 #ifdef TESTALL
             MMeshType mType = GENERATE(MMeshType::EQuadrilateral, MMeshType::ETriangular, MMeshType::ETetrahedral, MMeshType::EHexahedral);
 #else
-            MMeshType mType = GENERATE(MMeshType::ETriangular, MMeshType::EHexahedral);
+            MMeshType mType = GENERATE(MMeshType::ETriangular, MMeshType::EQuadrilateral, MMeshType::EHexahedral);
 #endif
             SECTION("Mesh type: " + std::string(MeshTypeToChar(mType))) {
 #ifdef TESTALL
@@ -174,9 +175,9 @@ TEST_CASE("2D and 3D linear solution", "[h1_space_creator_test]")
 #endif
                     SECTION("extraporder=" + std::to_string(extraporder)) {
 #ifdef TESTALL
-                        HybridizationType hType = GENERATE(HybridizationType::ENone, HybridizationType::EStandard, HybridizationType::EStandardSquared);
+                        HybridizationType hType = GENERATE(HybridizationType::ENone, HybridizationType::EStandard, HybridizationType::EStandardSquared, HybridizationType::ESemiHybrid);
 #else
-                        HybridizationType hType = GENERATE(HybridizationType::EStandard);
+                        HybridizationType hType = GENERATE(HybridizationType::EStandard, HybridizationType::ESemiHybrid);
 #endif
                         SECTION("Hybridization type: " + std::string(HybridizationTypeToChar(hType))) {
                             
@@ -195,10 +196,17 @@ TEST_CASE("2D and 3D linear solution", "[h1_space_creator_test]")
 #ifdef TESTALL
                                     bool isRef = GENERATE(false, true);
 #else
-                                    bool isRef = GENERATE(true);
+                                    bool isRef = GENERATE(false, true);
 #endif
                                     SECTION("isRef=" + std::to_string(isRef)) {
-                                        TestH1ApproxSpaceCreator(sType, pType, pOrder, isRBSpaces, mType, extraporder, isCondensed, hType, isRef);
+                                        if (hType == HybridizationType::ESemiHybrid && isRef) {
+                                            std::cout << "Skipping semi-hybridization with adaptive refinement.\n";
+                                        } else if (hType == HybridizationType::ESemiHybrid && pType == ProblemType::EElastic &&
+                                            (mType == MMeshType::ETetrahedral || mType == MMeshType::EHexahedral)) {
+                                            std::cout << "Skipping semi-hybrid elasticity outside 2D.\n";
+                                        } else {
+                                            TestH1ApproxSpaceCreator(sType, pType, pOrder, isRBSpaces, mType, extraporder, isCondensed, hType, isRef);
+                                        }
                                     }
                                 }
                             }
@@ -212,7 +220,7 @@ TEST_CASE("2D and 3D linear solution", "[h1_space_creator_test]")
 
 TEST_CASE("2D Constant solution", "[h1_space_creator_test]") {
     H1Family sType = H1Family::EH1Standard;
-    HybridizationType hybtype = GENERATE(HybridizationType::ENone, HybridizationType::EStandard, HybridizationType::EStandardSquared);
+    HybridizationType hybtype = GENERATE(HybridizationType::ENone, HybridizationType::EStandard, HybridizationType::EStandardSquared, HybridizationType::ESemiHybrid);
     SECTION("HybridizationType = " + std::string(HybridNames.at(hybtype))) {
         ProblemType pType = GENERATE(ProblemType::EElastic, ProblemType::EDarcy);
         SECTION("ProblemType = " + std::string(ProblemNames.at(pType))) {
@@ -636,6 +644,28 @@ void CheckNEqCondensedProb(TPZCompMesh* cmesh, TPZH1ApproxCreator& h1creator, MM
     TPZCompMesh* pmesh = mpcmesh->MeshVector()[1];
     const int lagmatid = h1creator.HybridData().fLagrangeData[0].fLagrangeMatId;
     const int dim = mpcmesh->Dimension();
+
+    if (h1creator.HybridType() == HybridizationType::ESemiHybrid) {
+        // Each interior pair retains its shared high modes and a low-order
+        // multiplier; together they have the size of one original flux trace.
+        int expected = 0;
+        for (auto *flux : mpcmesh->MeshVector()[0]->ElementVec()) {
+            if (!flux || !flux->Reference() || flux->Reference()->MaterialId() != lagmatid) continue;
+            TPZGeoElSide side(flux->Reference());
+            const auto paired = side.Neighbour().HasNeighbour(lagmatid);
+            if (paired && side.Element()->Index() < paired.Element()->Index()) {
+                for (int connect = 0; connect < flux->NConnects(); ++connect) {
+                    expected += flux->Connect(connect).NDof();
+                }
+            }
+        }
+        std::cout << "Expected semi-hybrid equations: " << expected << std::endl;
+        std::cout << "Mesh equations: " << mpcmesh->NEquations() << std::endl;
+#ifndef USE_MAIN
+        REQUIRE(mpcmesh->NEquations() == expected);
+#endif
+        return;
+    }
     
     int nlag = 0;
     for(auto cel : pmesh->ElementVec()) {

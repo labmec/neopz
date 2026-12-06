@@ -15,6 +15,7 @@
 #include "pzintel.h"
 #include "pzelementgroup.h"
 #include "pzcondensedcompel.h"
+#include <list>
 #include "TPZCompElUnitaryLagrange.h"
 #include "TPZCompElHDivDuplConnects.h"
 #include "TPZCompElHDivDuplConnectsBound.h"
@@ -94,11 +95,6 @@ void TPZHDivApproxCreator::CheckSetupConsistency() {
 }
 
 void TPZHDivApproxCreator::CreateAtomicMeshes(TPZManVector<TPZCompMesh*,7>& meshvec, int& lagLevelCounter){
-    if (fHybridType != HybridizationType::ENone){
-        ComputePeriferalMaterialIds();
-        AddHybridizationGeoElements();
-    }
-
     bool isElastic = fProbType == ProblemType::EElastic;
     bool isDarcy = fProbType == ProblemType::EDarcy;
     if (isElastic){
@@ -145,27 +141,24 @@ void TPZHDivApproxCreator::CreateAtomicMeshes(TPZManVector<TPZCompMesh*,7>& mesh
 
 void TPZHDivApproxCreator::CreateMultiPhysicsMesh(TPZManVector<TPZCompMesh*,7>& meshvec, int& lagLevelCounter, TPZMultiphysicsCompMesh*& cmeshmulti){
     bool isElastic = fProbType == ProblemType::EElastic;
-    bool isDarcy = fProbType == ProblemType::EDarcy;
     
     cmeshmulti = CreateMultiphysicsSpace(meshvec);
 
-    // PrintMeshElementsConnectInfo(cmeshmulti);
-    if (fShouldCondense){
-        if (isElastic && !fIsRBSpaces && fHybridType == HybridizationType::ENone){
-            // In this case, the third (corresponding to the laglevCounter - 1) is the rotation mesh, whose can be condensed.
-            // Displacements should be kept uncondensed
-            TPZCompMeshTools::CondenseElements(cmeshmulti,lagLevelCounter-2,false);
+    if (fShouldCondense) {
+        if (fHybridType == HybridizationType::ENone) {
+          // we do not group the elements. We just condense
+            CondensationOptions options;
+            options.target = CondensationTarget::IndividualElements;
+            options.protection = ConnectProtection::AtOrAboveLagrangeLevel;
+            if (isElastic && !fIsRBSpaces) {
+                // Retain displacement connects; rotation connects may be condensed.
+                options.lagrangeLevel = lagLevelCounter - 2;
+            } else {
+                options.lagrangeLevel = lagLevelCounter - (fCondensePressure ? 0 : 1);
+            }
+            CondenseMeshElements(cmeshmulti, options);
         } else {
-            if(fHybridType == HybridizationType::ENone){
-                if (!fCondensePressure){
-                    TPZCompMeshTools::CondenseElements(cmeshmulti,lagLevelCounter-1,false);
-                }else{
-                    TPZCompMeshTools::CondenseElements(cmeshmulti,lagLevelCounter,false);
-                }
-            }
-            else{
-                GroupAndCondenseElements(cmeshmulti);
-            }
+            GroupAndCondenseElements(cmeshmulti);
         }
     }
     
@@ -180,8 +173,14 @@ void TPZHDivApproxCreator::CreateMultiPhysicsMesh(TPZManVector<TPZCompMesh*,7>& 
 
 TPZMultiphysicsCompMesh * TPZHDivApproxCreator::CreateApproximationSpace(){
 //    std::cout << "\n---------------- Creating Space -----------------" << std::endl;
-    CheckSetupConsistency();
-    SetMeshElementType();
+  CheckSetupConsistency();
+  SetMeshElementType();
+
+  if (fHybridType != HybridizationType::ENone){
+      ComputePeriferalMaterialIds();
+      AddHybridizationGeoElements();
+  }
+
 
     int lagLevelCounter = 1;
     TPZManVector<TPZCompMesh*,7> meshvec(fNumMeshes);
@@ -249,6 +248,8 @@ TPZCompMesh * TPZHDivApproxCreator::CreateHDivSpace(){
     
     if(fHybridType == HybridizationType::EStandard || fHybridType == HybridizationType::EStandardSquared) {
         CreateHybridHDivMesh(cmesh);
+    } else if (fProbType == ProblemType::EElastic && fHybridType == HybridizationType::ESemiHybrid) {
+      CreateHybridHDivMesh(cmesh);
     }
     else if (fHybridType == HybridizationType::ESemiHybrid){
         cmesh->ApproxSpace().SetAllCreateFunctionsHDivDuplConnects(dim);
@@ -327,6 +328,7 @@ void TPZHDivApproxCreator::FixSideOrientHydridMesh(TPZCompMesh* cmesh) {
             auto neigh = gelside.HasNeighbour(fHybridizationData.fWrapMatId);
             if(neigh){
                 TPZInterpolatedElement *intel = dynamic_cast<TPZInterpolatedElement *>(cel);
+                if(!intel) DebugStop();
                 intel->SetSideOrient(is, 1);
             }
         }
@@ -470,20 +472,20 @@ TPZCompMesh * TPZHDivApproxCreator::CreateL2Space(int pOrder, const int lagLevel
         // std::ofstream out("pmesh1.txt");
         // cmesh->Print(out);
         // Then we insert the lagrange materials into this l2 space cmesh
+      if(fHybridizationData.fLagrangeData.size()) {
         const int lagmatid = fHybridizationData.fLagrangeData[0].fLagrangeMatId;
         TPZNullMaterial<> *nullmat = new TPZNullMaterial<>(lagmatid,dim-1,nstate);
         cmesh->InsertMaterialObject(nullmat);
-        
         int lagpord = pOrder;
-//        if (fProbType == ProblemType::EElastic) lagpord -= fExtraInternalPOrder;
+        //        if (fProbType == ProblemType::EElastic) lagpord -= fExtraInternalPOrder;
         if (fHybridType == HybridizationType::ESemiHybrid) lagpord = 0;
         if (lagpord > 0){
-            cmesh->SetDefaultOrder(lagpord);
-            cmesh->SetAllCreateFunctionsContinuous();
-            cmesh->ApproxSpace().CreateDisconnectedElements(true);
+          cmesh->SetDefaultOrder(lagpord);
+          cmesh->SetAllCreateFunctionsContinuous();
+          cmesh->ApproxSpace().CreateDisconnectedElements(true);
         } else {
-            cmesh->SetDefaultOrder(0);
-            cmesh->SetAllCreateFunctionsDiscontinuous();
+          cmesh->SetDefaultOrder(0);
+          cmesh->SetAllCreateFunctionsDiscontinuous();
         }
         
         // Now we only autobuild the langrange materials
@@ -491,6 +493,7 @@ TPZCompMesh * TPZHDivApproxCreator::CreateL2Space(int pOrder, const int lagLevel
         matidtobuild.insert(lagmatid);
         cmesh->SetDimModel(dim-1);
         cmesh->AutoBuild(matidtobuild);
+      }
         // std::ofstream out2("pmesh2.txt");
         // cmesh->Print(out2);
     }
@@ -533,15 +536,27 @@ TPZMultiphysicsCompMesh * TPZHDivApproxCreator::CreateMultiphysicsSpace(const TP
         auto * nullmatWrap = new TPZNullMaterialCS<>(fHybridizationData.fWrapMatId,dim-1,nstate);
         cmesh->InsertMaterialObject(nullmatWrap);
 
+      if(fHybridizationData.fLagrangeData.size()) {
         auto * nullmatLag = new TPZNullMaterialCS<>(fHybridizationData.fLagrangeData[0].fLagrangeMatId,dim-1,nstate);
         cmesh->InsertMaterialObject(nullmatLag);
+      }    /// Configure the Lagrange multiplier and interface material ids for a hybridization type
+//      void ConfigureLagrangeData(HybridizationType hybrid);
+
+
     }
 
     TPZManVector<int> active(meshvec.size(),1);
     cmesh->ApproxSpace().Style() = TPZCreateApproximationSpace::EMultiphysics;
     cmesh->BuildMultiphysicsSpace(active, meshvec);
     
-    if(fHybridType != HybridizationType::ENone){
+    if (fProbType == ProblemType::EElastic && fHybridType == HybridizationType::ESemiHybrid) {
+        CtoMFCel fluxPairs;
+        ComputeOrthogonalizingRestraints(*cmesh, fluxPairs,
+                                        fHybridizationData.fWrapMatId, SemiHybridSpace::HDiv);
+        if (fShouldHybridizeLowOrderFluxes) {
+            TPZApproxCreator::HybridizeLowOrderFluxes(*cmesh, fluxPairs);
+        }
+    } else if(fHybridType != HybridizationType::ENone){
         InsertInterfaceMaterialObjects(cmesh);
         AddInterfaceComputationalElements(cmesh);
     }
@@ -634,150 +649,152 @@ TPZCompMesh * TPZHDivApproxCreator::CreateRotationSpace(const int pOrder, const 
 }
 
 void TPZHDivApproxCreator::GroupAndCondenseElements(TPZMultiphysicsCompMesh *mcmesh) {
-    if(mcmesh->GetSolType()==ESolType::EComplex){
-        //we dont create condensed complex elements yet
-        DebugStop();
-    }
-    const int dim = mcmesh->Dimension();
-    
-    TPZVec<int64_t> elementgroup; // it is resized inside AssociateElements()
-    if (fHybridType == HybridizationType::ESemiHybrid){
-        AssociateElementsDuplConnects(mcmesh,elementgroup);
+  if (mcmesh->GetSolType() == ESolType::EComplex) DebugStop();
+  if(fHybridType == HybridizationType::ESemiHybrid && fProbType == ProblemType::EElastic) {
+    SHGroupAndCondenseElements(mcmesh);
+  } else
+  {
+    TPZVec<int64_t> groups;
+    if (fHybridType == HybridizationType::ESemiHybrid && fProbType == ProblemType::EDarcy) {
+      AssociateElementsDuplConnects(mcmesh, groups);
     } else {
-        AssociateElements(mcmesh, elementgroup);
+      AssociateElements(mcmesh, groups);
     }
-
-    int64_t nel = elementgroup.size();
-
-    std::map<int64_t, TPZElementGroup *> groupmap;
-    //    std::cout << "Groups of connects " << groupindex << std::endl;
-    for (int64_t el = 0; el<nel; el++) {
-        int64_t groupnum = elementgroup[el];
-        if(groupnum == -1) continue;
-        auto iter = groupmap.find(groupnum);
-        if (groupmap.find(groupnum) == groupmap.end()) {
-            int64_t index;
-            TPZElementGroup *elgr = new TPZElementGroup(*mcmesh);
-            groupmap[groupnum] = elgr;
-            elgr->AddElement(mcmesh->Element(el));
-        }
-        else
-        {
-            iter->second->AddElement(mcmesh->Element(el));
-        }
-    }
-    mcmesh->ComputeNodElCon();
-    // @TODO depending on the hybridization type, we may need to increment the elconnected of the lagrange connects
-//    if(fHybridType == HybridizationType::EStandard)
-//    {
-//        int lagCTEspace2 = 4;
-//        int64_t nconnects = mcmesh->NConnects();
-//        for (int64_t ic = 0; ic<nconnects; ic++) {
-//            TPZConnect &c = mcmesh->ConnectVec()[ic];
-//            if(c.LagrangeMultiplier() == lagCTEspace2) c.IncrementElConnected();
-//        }
-//    }
-    nel = mcmesh->NElements();
-    for (int64_t el = 0; el < nel; el++) {
-        TPZCompEl *cel = mcmesh->Element(el);
-        TPZElementGroup *elgr = dynamic_cast<TPZElementGroup *> (cel);
-        if (elgr) {
-            TPZCondensedCompEl *cond = new TPZCondensedCompElT<STATE>(elgr);
-            cond->SetKeepMatrix(false);
-        }
-    }
+    CreateElementGroups(mcmesh, groups);
+    CondenseMeshElements(mcmesh, CondensationOptions{});
     mcmesh->CleanUpUnconnectedNodes();
-    
-    
-//    int64_t nel = mcmesh->NElements();
-//    mcmesh->LoadReferences();
-//
-//    TPZCompEl *cel;
-//    TPZGeoEl *gel;
-//    TPZGeoElSide gelside;
-//    TPZGeoElSide neigh;
-//    TPZCompEl *celTarget;
-//
-//    std::set<int64_t> targetMatIds;
-//    targetMatIds.insert(fHybridizationData.fWrapMatId);
-//    targetMatIds.insert(fHybridizationData.fInterfaceMatId);
-//    std::set<int> bcmatids = GetBCMatIds();
-//    for(auto it : bcmatids){
-//        targetMatIds.insert(it);
-//    }
-//
-//    //    std::cout << "Groups of connects " << groupindex << std::endl;
-//    for (int64_t el = 0; el<nel; el++) {
-//        cel = mcmesh->Element(el);
-//        if(!cel){
-//            continue;
-//        }
-//        if (mcmesh->Element(el)->Dimension() != dim) {
-//            continue;
-//        }
-//        TPZElementGroup *elgr = new TPZElementGroup(*mcmesh);
-//
-//        gel = cel->Reference();
-//
-//        int firstSide;
-//        if (gel->Dimension() >= 0) {
-//            firstSide = gel->FirstSide(gel->Dimension() - 1);
-//        } else {
-//            DebugStop();
-//        }
-//
-//        elgr->AddElement(cel);
-//        for (int iside = firstSide; iside < gel->NSides() - 1; iside++) {
-//            gelside = TPZGeoElSide(gel, iside);
-//            neigh = gelside;
-//            if(gelside.HasNeighbour(bcmatids)){
-//                neigh = gelside.Neighbour();
-//                if(bcmatids.find(neigh.Element()->MaterialId()) != bcmatids.end()){
-//                    celTarget = neigh.Element()->Reference();
-//                    elgr->AddElement(celTarget);
-//                }
-//                else{
-//                    DebugStop(); // can this happen?
-//                }
-//            } else{
-//
-//                // TODO: Jeferson Nathan this methodology wont work for meshes with space restriction
-//                // Another ideia is to create a vector of ints with the size of nconnects of the mesh
-//                // and for each position we put the group to which that connect belongs
-//                // Then, we use this information to group the connects!
-//
-//
-//                neigh = gelside.Neighbour();
-//                std::vector<int> targetMatIds= {fHybridizationData.fWrapMatId,fHybridizationData.fInterfaceMatId};
-//                for (int ineigh = 0; ineigh < 2; ineigh++) {
-//                    if (neigh.Element()->MaterialId() != targetMatIds[ineigh]) {
-//                        DebugStop();
-//                    }
-//                    celTarget = neigh.Element()->Reference();
-//                    elgr->AddElement(celTarget);
-//                    neigh = neigh.Neighbour();
-//                }
-//
-//            }
-//        }
-//    }
-//    mcmesh->ComputeNodElCon();
-//    int neoNel = mcmesh->NElements();
-//    for (int64_t el = nel; el < neoNel; el++) {
-//        TPZCompEl *cel = mcmesh->Element(el);
-//        TPZElementGroup *elgr = dynamic_cast<TPZElementGroup *> (cel);
-//        if (!elgr) {
-//            DebugStop();
-//        }
-//        TPZCondensedCompEl *cond = new TPZCondensedCompEl(elgr);
-//        cond->SetKeepMatrix(false);
-//    }
-//
-//    mcmesh->CleanUpUnconnectedNodes();
-    
+  }
 }
+
+/// Group and condense the semi-hybrid elements.
+void TPZHDivApproxCreator::SHGroupAndCondenseElements(TPZMultiphysicsCompMesh *mcmesh) {
+  TPZGeoMesh *gmesh = mcmesh->Reference();
+  gmesh->ResetReference();
+  mcmesh->LoadReferences();
+  int64_t nel = mcmesh->NElements();
+  int dim = mcmesh->Dimension();
+  int64_t ncon = mcmesh->NConnects();
+  TPZManVector<int64_t,300> connectgroup(ncon,-1);
+  std::set<int> bcMatIds = GetBCMatIds();
+  std::list<TPZCompEl *> elgrouplist;
+  for (int64_t el = 0; el < nel; el++) {
+    TPZCompEl *cel = mcmesh->Element(el);
+    if (!cel) continue;
+    TPZGeoEl *gel = cel->Reference();
+    if (!gel) continue;
+    if (gel->Dimension() != dim) continue;
+    TPZElementGroup *elgroup = new TPZElementGroup(*mcmesh);
+    elgroup->AddElement(cel);
+    int64_t groupindex = elgroup->Index();
+    std::set<int64_t> connectlist;
+    cel->BuildConnectList(connectlist);
+    int ncon = cel->NConnects();
+    for (auto conindex : connectlist) {
+      if (connectgroup[conindex] != -1) {
+        connectgroup[conindex] = -2; // this connect is associated with more than one element group
+      } else if(connectgroup[conindex] == -2) {
+        DebugStop(); // this should not happen, a connect should not be associated with more than two element groups
+      } else {
+        connectgroup[conindex] = groupindex;
+      }
+    }
+    int firstside = gel->FirstSide(dim - 1);
+    int lastside = gel->NSides();
+    for (int side = firstside; side < lastside - 1; side++) {
+      TPZGeoElSide gelside(gel, side);
+
+      TPZGeoElSide neighbour = gelside.Neighbour();
+      int neighmatid = neighbour.Element()->MaterialId();
+      if(neighmatid == fHybridizationData.fWrapMatId) {
+        TPZGeoEl *gelwrap = neighbour.Element();
+        TPZCompEl *celwrap = gelwrap->Reference();
+        if (!celwrap) {
+          std::cout << "TPZHDivApproxCreator::SHGroupAndCondenseElements error. The wrap element does not have a computational element\n";
+          DebugStop();
+        }
+        int64_t wrapconindex = celwrap->ConnectIndex(0);
+        if (connectgroup[wrapconindex] != groupindex) {
+          std::cout << "TPZHDivApproxCreator::SHGroupAndCondenseElements error. The wrap connect is not associated with the same element group as the original element\n";
+          DebugStop();
+        }
+        elgroup->AddElement(celwrap);
+      }
+      auto bcneighbor = gelside.HasNeighbour(bcMatIds);
+      if (bcneighbor) {
+        TPZGeoEl *gel = bcneighbor.Element();
+        TPZCompEl *cel = gel->Reference();
+        if (!cel) {
+          std::cout << "TPZHDivApproxCreator::SHGroupAndCondenseElements error. The neighbour element does not have a computational element\n";
+          DebugStop();
+        }
+        int64_t bcconindex = cel->ConnectIndex(0);
+        if (connectgroup[bcconindex] != groupindex) {
+          std::cout << "TPZHDivApproxCreator::SHGroupAndCondenseElements error. The neighbour connect is not associated with the same element group as the original element\n";
+          DebugStop();
+        }
+        elgroup->AddElement(cel);
+      }
+    }
+    elgrouplist.push_back(elgroup);
+  }
+  // add all elements that have a connect that is associated with an element group to that element group
+  for (int64_t el = 0; el < nel; el++) {
+    TPZCompEl *cel = mcmesh->Element(el);
+    if (!cel) continue;
+    int ncon = cel->NConnects();
+    std::set<int64_t> connectlist;
+    cel->BuildConnectList(connectlist);
+    int64_t elgroupindex = -1;
+    for (auto conindex : connectlist) {
+      int64_t groupindex = connectgroup[conindex];
+      if (groupindex == -1 || groupindex == -2) continue;
+      if(elgroupindex == -1) {
+        elgroupindex = groupindex;
+      } else if(groupindex != elgroupindex) {
+        std::cout << "TPZHDivApproxCreator::SHGroupAndCondenseElements error. The connect is associated with more than one element group\n";
+        DebugStop();
+      }
+      TPZElementGroup *elgroup = dynamic_cast<TPZElementGroup *>(mcmesh->Element(groupindex));
+      if (!elgroup) {
+        std::cout << "TPZHDivApproxCreator::SHGroupAndCondenseElements error. The element group is not a TPZElementGroup\n";
+        DebugStop();
+      }
+      elgroup->AddElement(cel);
+    }
+  }
+  mcmesh->ComputeNodElCon();
+  auto &meshvec = mcmesh->MeshVector();
+  int nmeshes = meshvec.size();
+  auto &activevec = mcmesh->GetActiveApproximationSpaces();
+  TPZManVector<int64_t, 7> firstconnect(meshvec.size() + 1, 0);
+  for (int m = 0; m < nmeshes; m++) {
+    if (activevec[m] == 0) {
+      firstconnect[m + 1] = firstconnect[m];
+    } else {
+      firstconnect[m + 1] = firstconnect[m] + meshvec[m]->NConnects();
+    }
+  }
+  if (this->fIsRBSpaces) {
+    int rgbspace = 4;
+    for (int64_t ic = firstconnect[rgbspace]; ic < firstconnect[rgbspace + 1]; ic++) {
+      TPZConnect &c = mcmesh->ConnectVec()[ic];
+      c.IncrementElConnected();
+    }
+  }
+
+  for (auto elgroup : elgrouplist) {
+    TPZCondensedCompElT<STATE> *condensed = new TPZCondensedCompElT<STATE>(elgroup, false);
+  }
+  mcmesh->ComputeNodElCon();
+  mcmesh->CleanUpUnconnectedNodes();
+}
+
 void TPZHDivApproxCreator::AddInterfaceComputationalElements(TPZMultiphysicsCompMesh *mphys)
 {
+    if (fProbType == ProblemType::EDarcy && fHybridType == HybridizationType::ESemiHybrid) {
+        AddInterfaceComputationalElementsBackup(mphys);
+        return;
+    }
 #ifdef LOG4CXX
     std::map<int,int> numcreated;
 #endif
@@ -1277,57 +1294,8 @@ void TPZHDivApproxCreator::SemiHybridizeDuplConnects(TPZCompMesh *cmesh) {
 
 }
 
-void TPZHDivApproxCreator::AssociateElements(TPZCompMesh *cmesh, TPZVec<int64_t> &elementgroup) {
-    
-    // First, associate all the connects of a certain element to its index
-    int64_t nel = cmesh->NElements();
-    elementgroup.Resize(nel, -1);
-    elementgroup.Fill(-1);
-    int64_t nconnects = cmesh->NConnects();
-    TPZVec<int64_t> groupindex(nconnects, -1);
-    int dim = cmesh->Dimension();
-    //The group index of connects belonging to volumetric elements equals its index.
-    for (TPZCompEl *cel : cmesh->ElementVec()) {
-        if (!cel || !cel->Reference() || cel->Reference()->Dimension() != dim) {
-            continue;
-        }
-        elementgroup[cel->Index()] = cel->Index();
-        TPZStack<int64_t> connectlist;
-        cel->BuildConnectList(connectlist);
-        for (auto cindex : connectlist) {
-#ifdef PZDEBUG
-            if (groupindex[cindex] != -1) {
-                DebugStop();
-            }
-#endif
-            groupindex[cindex] = cel->Index();
-        }
-    }
-
-    for (TPZCompEl *cel : cmesh->ElementVec()) {
-        if (!cel || !cel->Reference()) {
-            continue;
-        }
-        TPZStack<int64_t> connectlist;
-        cel->BuildConnectList(connectlist);
-        int64_t celindex = cel->Index();
-        
-        TPZVec<int> connectgroup(connectlist.size());
-        for(int i=0; i<connectlist.size(); i++) connectgroup[i] = groupindex[connectlist[i]];
-        int64_t groupfound = -1;
-        for (auto cindex : connectlist) {
-            if (groupindex[cindex] != -1) {
-                elementgroup[celindex] = groupindex[cindex];
-                //two connects in the same element can't belong to different computational element groups,
-                //but in interface elements, some connects might belong to a certain element group, while others might not be initialized.
-                if(groupfound != -1 && groupfound != groupindex[cindex])
-                {
-                    DebugStop();
-                }
-                groupfound = groupindex[cindex];
-            }
-        }
-    }
+void TPZHDivApproxCreator::AssociateElements(TPZCompMesh *cmesh, TPZVec<int64_t> &groups) {
+    AssociateVolumeElements(cmesh, groups, GroupingPolicy::VolumeConnects);
 }
 
 void TPZHDivApproxCreator::AssociateElementsDuplConnects(TPZCompMesh *cmesh, TPZVec<int64_t> &elementgroup)

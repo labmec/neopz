@@ -68,6 +68,14 @@ public:
 
 protected:
 
+    /// Build the hybrid geometry for the selected H1 formulation.
+    void AddHybridizationGeoElements() override;
+
+    /// Explicit execution hooks for specialized creators; neither changes fHybridType.
+    void GroupElementsWithPolicy(TPZMultiphysicsCompMesh *mcmesh, GroupingPolicy policy);
+    void CondenseElementsWithOptions(TPZMultiphysicsCompMesh *mcmesh,
+                                    const CondensationOptions &options);
+
     /// Create boundary HDiv space/cmesh
     virtual TPZCompMesh *CreateBoundaryHDivSpace();
 
@@ -93,7 +101,7 @@ protected:
     /// @param wrapcel is usually a wrap computational element.
     TPZCompEl *FindHDivNeighbouringElement(TPZCompEl *wrapcel);
 
-    /// Creates the multiphysics compmesh based on the vector of atomic meshes
+    /// Builds the multiphysics mesh and its interfaces before condensation.
     /// @param meshvector vector of atomic meshes. For instance HDiv and L2 for Darcy problem
     TPZMultiphysicsCompMesh * CreateMultiphysicsSpace(TPZManVector<TPZCompMesh*> &meshvector);
 
@@ -113,6 +121,31 @@ protected:
     /// Does not (yet?) support semi hybridizations
     /// @param elementgroup maps some comp. elements to a certain volumetric element to be grouped up;
     void AssociateElements(TPZCompMesh *cmesh, TPZVec<int64_t> &elementgroup);
+
+public:
+    /// @name Semi-hybrid approximation
+    /// Methods and options specific to semi-hybrid approximations.
+    /// @{
+
+    /// Disable low-order flux hybridization in semi-hybrid spaces to inspect the restraints.
+    void SetShouldHybridizeLowOrderFluxes(bool value) { fShouldHybridizeLowOrderFluxes = value; }
+
+protected:
+    /// Split the paired boundary flux geometry for semi-hybridization.
+    void SHAddGeoElements();
+
+    /// Attach semi-hybrid flux and algebraic interface elements to existing groups.
+    void SHAddToGroups(TPZMultiphysicsCompMesh *mcmesh);
+
+    /// Couple the constant connects of native duplicated-connect Darcy traces.
+    void HybridizeDarcyLowOrderFluxes(TPZMultiphysicsCompMesh &mcmesh);
+
+    bool fShouldHybridizeLowOrderFluxes = true;
+
+    /// True once the low-order fluxes of the current mesh have been hybridized.
+    bool fLowOrderFluxHybridized = false;
+
+    /// @}
 };
 
 #endif

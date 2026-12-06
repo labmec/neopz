@@ -1,1 +1,2 @@
 add_unit_test(TestHDivApproxSpaceCreator TestHDivApproxSpaceCreator.cpp)
+add_unit_test(TestHDivSemiHybridApproxCreator TestHDivSemiHybridApproxCreator.cpp)

@@ -12,6 +12,9 @@
 #include "pzintel.h"
 #include "TPZLagrangeMultiplierCS.h"
 #include "pzlog.h"
+#include "pzelementgroup.h"
+#include "pzcondensedcompel.h"
+#include "TPZCompMeshTools.h"
 
 #ifdef PZ_LOG
 static TPZLogger logger("TPZApproxCreator");
@@ -92,13 +95,31 @@ void TPZApproxCreator::ConfigureLagrangeData(HybridizationType hybrid)
 
 void TPZApproxCreator::AddHybridizationGeoElements()
 {
-  /// For fHybridType == HybridizationType::EStandard, wrap, interface and lagrange geometric elements are created;
-  ///     if fHybridizeBCLevel == 0, the boundary is not hybridized, if fHybridizeBCLevel == 1, it is.
-  /// For EStandardSquared, wrap, interface, lagrange, second interface and second lagrange
-  /// geometric elements are created;
-  ///     BC can be hybridized 0, 1 or 2 times in this set up;
-  /// ESemiHybrid uses the derived creator to split the boundary flux space.
+  switch (fHybridType) {
+    case HybridizationType::ENone:
+      break;
+    case HybridizationType::EStandard:
+      AddFirstLayerHybridizationGeoElements();
+      break;
+    case HybridizationType::ESemiHybrid:
+      if (fHybridizationData.fLagrangeData.size()) {
+        AddFirstLayerHybridizationGeoElements();
+      } else {
+        AddFirstLayerWrapGeoElements();
+      }
+      break;
+    case HybridizationType::EStandardSquared:
+      AddFirstLayerHybridizationGeoElements();
+      AddHybridSquareGeoElements();
+      break;
+    default:
+      DebugStop();
+      break;
+  }
+}
 
+void TPZApproxCreator::AddFirstLayerHybridizationGeoElements()
+{
   if (fHybridType == HybridizationType::ENone)
   {
     std::cout << "Hybridization type is none, this method should not be called\n";
@@ -109,19 +130,28 @@ void TPZApproxCreator::AddHybridizationGeoElements()
     std::cout << "\nERROR! Please call TPZApproxCreator::ConfigureLagrangeData() before calling this method.\n";
     DebugStop();
   }
-  else
-  {
-  }
 
+  AddFirstLayerWrapGeoElements();
+  AddFirstLayerInterfaceGeoElements();
+#ifdef PZDEBUG
+  {
+    //        std::ofstream out("gmesh.txt");
+    //        fGeoMesh->Print(out);
+  }
+  // Check if neighborhood is correct
+  CheckNeighborhoodHybridization();
+#endif
+}
+
+void TPZApproxCreator::AddFirstLayerWrapGeoElements()
+{
 #ifdef PZ_LOG
   std::map<int, int> numcreated;
 #endif
-  // create the wrap and interface geometric elements
-  // the creation of wrap and interface needs to happen in separate loops when there are hanging nodes
+  // Create all wraps before interfaces so hanging sides see their neighbours.
   int64_t nel = fGeoMesh->NElements();
   int dim = fGeoMesh->Dimension();
   std::set<int> bcMatIds = GetBCMatIds();
-  // Wrap and interface creation for standard hyb.
   for (int64_t el = 0; el < nel; el++)
   {
     TPZGeoEl *gel = fGeoMesh->Element(el);
@@ -169,9 +199,29 @@ void TPZApproxCreator::AddHybridizationGeoElements()
     }
   }
 
-  // Creates the lagrange geometric elements
-  // we create the interface geometric elements here
-  nel = fGeoMesh->NElements();
+#ifdef PZ_LOG
+  if (logger.isDebugEnabled())
+  {
+    std::stringstream sout;
+    sout << __PRETTY_FUNCTION__ << std::endl;
+    for (auto it : numcreated)
+    {
+      sout << "Material id " << it.first << " number of elements created " << it.second << std::endl;
+    }
+    LOGPZ_DEBUG(logger, sout.str())
+  }
+#endif
+}
+
+void TPZApproxCreator::AddFirstLayerInterfaceGeoElements()
+{
+#ifdef PZ_LOG
+  std::map<int, int> numcreated;
+#endif
+  // Include the wraps created by AddFirstLayerWrapGeoElements().
+  int64_t nel = fGeoMesh->NElements();
+  int dim = fGeoMesh->Dimension();
+  std::set<int> bcMatIds = GetBCMatIds();
   for (int64_t el = 0; el < nel; el++)
   {
     TPZGeoEl *gel = fGeoMesh->Element(el);
@@ -313,18 +363,6 @@ void TPZApproxCreator::AddHybridizationGeoElements()
     LOGPZ_DEBUG(logger, sout.str())
   }
 #endif
-#ifdef PZDEBUG
-  {
-    //        std::ofstream out("gmesh.txt");
-    //        fGeoMesh->Print(out);
-  }
-  // Check if neighborhood is correct
-  CheckNeighborhoodHybridization();
-#endif
-  if (fHybridType == HybridizationType::EStandardSquared)
-  {
-    this->AddHybridSquareGeoElements();
-  }
 }
 
 void TPZApproxCreator::CheckNeighborhoodHybridization() const
@@ -991,7 +1029,7 @@ void TPZApproxCreator::HybridizationData::SetProblemHybridHDiv(ProblemType prob,
       fLagrangeData[0].fLeftMultiplier = -1.;
       fLagrangeData[0].fRightMultiplier = -1.;
     }
-    else if (hybrid == HybridizationType::ESemiHybrid)
+    else if (hybrid == HybridizationType::ESemiHybrid && fLagrangeData.size() != 0)
     {
       fLagrangeData[0].fLeftMultiplier = -1.;
       fLagrangeData[0].fRightMultiplier = 1.;
@@ -1237,97 +1275,71 @@ void TPZApproxCreator::ComputeOrthogonalizingR(TPZFMatrix<REAL> &B, TPZFMatrix<R
   Restraint.PutSub(0, 3, b2);
 }
 
-/// @brief Compute the constraints to orthogonalize the restraints
-// this function will compute restraints for all boundary flux connects
-void TPZApproxCreator::ComputeOrthogonalizingRestraints(TPZMultiphysicsCompMesh &mfmesh, CtoMFCel &geltogel, int64_t lagrangeMatId)
+void TPZApproxCreator::ComputeOrthogonalizingRestraints(
+    TPZMultiphysicsCompMesh &mfmesh, CtoMFCel &fluxPairs,
+    int64_t fluxMatId, SemiHybridSpace space)
 {
-  int64_t nel = mfmesh.NElements();
-  int meshdim = mfmesh.Dimension();
-  for (int64_t el = 0; el < nel; el++)
-  {
-    TPZCompEl *celleft = mfmesh.Element(el);
-    if (!celleft)
-      continue;
-    TPZGeoEl *gelleft = celleft->Reference();
-    if (!gelleft)
-      continue;
-    int matid = gelleft->MaterialId();
-    if (matid != lagrangeMatId)
-      continue;
-    if (gelleft->Dimension() != meshdim - 1)
-      DebugStop();
-    if (celleft->NConnects() != 1)
-      DebugStop();
-    TPZConnect &cleft = celleft->Connect(0);
-    int64_t cleftindex = celleft->ConnectIndex(0);
-    if (cleft.HasDependency())
-    {
-      continue;
-    }
-    TPZGeoEl *gelright = 0;
-    {
-      TPZGeoElSide gelside(gelleft);
-      TPZGeoElSide neighbour = gelside.Neighbour().HasNeighbour(lagrangeMatId);
-        // in the symmetric tensor space, traction elements are also created for the boundary
-      if (!neighbour || neighbour == gelside)
-      {
-          continue;
+  const bool hdiv = space == SemiHybridSpace::HDiv;
+  fluxPairs.clear();
+  mfmesh.LoadReferences();
+  const int64_t nel = mfmesh.NElements();
+  const int dim = mfmesh.Dimension();
+  for (int64_t el = 0; el < nel; ++el) {
+    TPZCompEl *cel = mfmesh.Element(el);
+    if (!cel || !cel->Reference()) continue;
+    TPZGeoEl *gel = cel->Reference();
+    if (gel->MaterialId() != fluxMatId) continue;
+    if (gel->Dimension() != dim - 1 || cel->NConnects() != 1) DebugStop();
+    TPZConnect &connect = cel->Connect(0);
+    if (connect.HasDependency()) continue;
+
+    TPZGeoElSide side(gel);
+    TPZGeoElSide pairedSide = side.Neighbour().HasNeighbour(fluxMatId);
+    // Both formulations split interior trace pairs only. Boundary flux
+    // connects retain their original basis.
+    if (!pairedSide || pairedSide == side) continue;
+    TPZCompEl *paired = pairedSide.Element()->Reference();
+    if (!paired || paired->NConnects() != 1 || paired->Connect(0).HasDependency()) DebugStop();
+
+    auto *multi = dynamic_cast<TPZMultiphysicsElement *>(cel);
+    if (!multi) DebugStop();
+    auto *trace = dynamic_cast<TPZInterpolationSpace *>(multi->Element(0));
+    if (!trace) DebugStop();
+    const int64_t low = mfmesh.AllocateNewConnect(connect);
+    const int64_t high = mfmesh.AllocateNewConnect(connect);
+    TPZConnect &lowConnect = mfmesh.ConnectVec()[low];
+    TPZConnect &highConnect = mfmesh.ConnectVec()[high];
+    lowConnect.SetNState(1);
+    lowConnect.SetNShape(3);
+    mfmesh.Block().Set(lowConnect.SequenceNumber(), 3);
+    highConnect.SetNState(1);
+    highConnect.SetNShape(connect.NDof() - 3);
+    mfmesh.Block().Set(highConnect.SequenceNumber(), connect.NDof() - 3);
+    RestraintConnect(trace, multi, low, high);
+
+    for (TPZGeoElSide neighbour = side.Neighbour(); neighbour != side;
+         neighbour = neighbour.Neighbour()) {
+      if (!hdiv && neighbour != pairedSide) continue;
+      TPZCompEl *neighbourCel = neighbour.Element()->Reference();
+      if (!neighbourCel) continue;
+      auto *neighbourMulti = dynamic_cast<TPZMultiphysicsElement *>(neighbourCel);
+      if (!neighbourMulti) DebugStop();
+      auto *neighbourFlux = dynamic_cast<TPZInterpolationSpace *>(neighbourMulti->Element(0));
+      if (!neighbourFlux) DebugStop();
+      const int local = hdiv ? neighbourFlux->SideConnectLocId(0, neighbour.Side()) : 0;
+      if (local < 0) DebugStop();
+      TPZConnect &neighbourConnect = neighbourMulti->Connect(local);
+      if (neighbourConnect.NDof() != connect.NDof()) DebugStop();
+      if (!neighbourConnect.HasDependency()) {
+        // HDiv wraps share connects with their volume faces. Set the opposing
+        // volume-side orientation before propagating the same restraint matrix.
+        if (hdiv) neighbourFlux->SetSideOrient(neighbour.Side(), -1);
+        CopyRestraintConnect(connect, neighbourConnect, 1.);
       }
-      gelright = neighbour.Element();
     }
-    TPZCompEl *rightcel = gelright->Reference();
-    if (!rightcel)
-    {
-      DebugStop();
-    }
-    if (rightcel->NConnects() != 1)
-    {
-      DebugStop();
-    }
-    TPZConnect &cright = rightcel->Connect(0);
-    int64_t crightindex = rightcel->ConnectIndex(0);
-    if (cright.HasDependency())
-    {
-      DebugStop();
-    }
-    geltogel[gelleft->Index()] = gelright->Index();
-
-    // restrain the connect of the left lagrange multiplier to a connect representing the low order flux space and the remainder of dofs of the lagrange multiplier connect
-    int64_t newind1 = mfmesh.AllocateNewConnect(cleft);
-    TPZConnect &cnew1 = mfmesh.ConnectVec()[newind1];
-
-    int64_t newind2 = mfmesh.AllocateNewConnect(cleft);
-    TPZConnect &cnew2 = mfmesh.ConnectVec()[newind2];
-
-    // std::cout << "cleftindex " << cleftindex <<
-    // " crightindex " << crightindex << " newind1 " << newind1 << " newind2 " << newind2 << std::endl;
-    cnew1.SetNState(1);
-    cnew1.SetNShape(3);
-    int64_t seq1 = cnew1.SequenceNumber();
-    mfmesh.Block().Set(seq1, 3);
-    cnew2.SetNState(1);
-    cnew2.SetNShape(cleft.NDof() - 3);
-    int64_t seq2 = cnew2.SequenceNumber();
-    mfmesh.Block().Set(seq2, cleft.NDof() - 3);
-    // mfmesh.Block().Resequence();
-    TPZMultiphysicsElement *mfel = dynamic_cast<TPZMultiphysicsElement *>(celleft);
-    if (!mfel)
-      DebugStop();
-    // we assume the fluxmesh is the first mesh in the multiphysics computational mesh
-    TPZCompEl *fluxel = mfel->Element(0);
-    TPZInterpolationSpace *intel = dynamic_cast<TPZInterpolationSpace *>(fluxel);
-    RestraintConnect(intel, mfel, newind1, newind2);
-
-    // restrain the connect of the right lagrange multiplier to the same low order flux connect and the remainder of dofs of the lagrange multiplier connect
-    TPZMultiphysicsElement *mfelright = dynamic_cast<TPZMultiphysicsElement *>(rightcel);
-    if (!mfelright)
-      DebugStop();
-    if (!cleft.HasDependency())
-    {
-      DebugStop();
-    }
-    CopyRestraintConnect(cleft, cright);
+    fluxPairs[gel->Index()] = pairedSide.Element()->Index();
   }
+
   mfmesh.Block().Resequence();
   mfmesh.ExpandSolution();
   mfmesh.ComputeNodElCon();
@@ -1336,7 +1348,7 @@ void TPZApproxCreator::ComputeOrthogonalizingRestraints(TPZMultiphysicsCompMesh 
 
 /// @brief Copy the restraint of a connect to another connect
 //// Method related to the Semi hybridization.
-void TPZApproxCreator::CopyRestraintConnect(TPZConnect &cfrom, TPZConnect &cto)
+void TPZApproxCreator::CopyRestraintConnect(TPZConnect &cfrom, TPZConnect &cto, REAL mult)
 {
   int ndep = 0;
   for (TPZConnect::TPZDependBase *dep = cfrom.FirstDepend(); dep; dep = dep->fNext)
@@ -1357,7 +1369,11 @@ void TPZApproxCreator::CopyRestraintConnect(TPZConnect &cfrom, TPZConnect &cto)
     TPZConnect::TPZDepend<STATE> *dep = depvec[ndep - 1 - i];
     int64_t nr = dep->fDepMatrix.Rows();
     int64_t nc = dep->fDepMatrix.Cols();
-    cto.AddDependency(cto.SequenceNumber(), dep->fDepConnectIndex, dep->fDepMatrix, 0, 0, nr, nc);
+      auto depmatrix = dep->fDepMatrix;
+      if(mult != 1.) {
+          depmatrix *= mult;
+      }
+    cto.AddDependency(cto.SequenceNumber(), dep->fDepConnectIndex, depmatrix, 0, 0, nr, nc);
   }
 }
 
@@ -1408,4 +1424,101 @@ void TPZApproxCreator::HybridizeLowOrderFluxes(TPZMultiphysicsCompMesh &mfmesh, 
   mfmesh.ExpandSolution();
   mfmesh.ComputeNodElCon();
   mfmesh.CleanUpUnconnectedNodes();
+}
+
+void TPZApproxCreator::AssociateVolumeElements(TPZCompMesh *cmesh,
+    TPZVec<int64_t> &elementgroup, GroupingPolicy policy,
+    const std::set<int> &firstLayerInterfaceIds)
+{
+    elementgroup.Resize(cmesh->NElements(), -1);
+    elementgroup.Fill(-1);
+    TPZVec<int64_t> connectgroup(cmesh->NConnects(), -1);
+    for (TPZCompEl *cel : cmesh->ElementVec()) {
+        if (!cel || !cel->Reference() || cel->Reference()->Dimension() != cmesh->Dimension()) continue;
+        elementgroup[cel->Index()] = cel->Index();
+        TPZStack<int64_t> connects;
+        cel->BuildConnectList(connects);
+        for (auto index : connects) {
+#ifdef PZDEBUG
+            if (connectgroup[index] != -1) DebugStop();
+#endif
+            connectgroup[index] = cel->Index();
+        }
+    }
+    const bool propagate = policy == GroupingPolicy::IncludeFirstLayerFlux;
+    if (propagate && firstLayerInterfaceIds.empty()) DebugStop();
+    const int passes = propagate ? 2 : 1;
+    for (int pass = 0; pass < passes; pass++) {
+        for (TPZCompEl *cel : cmesh->ElementVec()) {
+            if (!cel || !cel->Reference()) continue;
+            TPZStack<int64_t> connects;
+            cel->BuildConnectList(connects);
+            int64_t group = -1;
+            for (auto index : connects) {
+                if (connectgroup[index] == -1) continue;
+                if (group != -1 && group != connectgroup[index]) DebugStop();
+                group = connectgroup[index];
+                elementgroup[cel->Index()] = group;
+            }
+            if (propagate && firstLayerInterfaceIds.count(cel->Reference()->MaterialId())) {
+                for (auto index : connects) connectgroup[index] = group;
+            }
+        }
+    }
+}
+
+void TPZApproxCreator::CreateElementGroups(TPZMultiphysicsCompMesh *cmesh,
+    const TPZVec<int64_t> &elementgroup)
+{
+    if (cmesh->GetSolType() == ESolType::EComplex) DebugStop();
+    const int64_t nel = elementgroup.size();
+    if (nel != cmesh->NElements()) DebugStop();
+    std::map<int64_t, TPZElementGroup *> groups;
+    for (int64_t el = 0; el < nel; el++) {
+        const int64_t group = elementgroup[el];
+        if (group == -1) continue;
+        if (group < 0 || !cmesh->Element(el)) DebugStop();
+        auto &groupElement = groups[group];
+        if (!groupElement) groupElement = new TPZElementGroup(*cmesh);
+        groupElement->AddElement(cmesh->Element(el));
+    }
+}
+
+void TPZApproxCreator::CondenseMeshElements(TPZMultiphysicsCompMesh *cmesh,
+    const CondensationOptions &options)
+{
+    if (options.protection != ConnectProtection::None && options.lagrangeLevel < 0) DebugStop();
+    if (options.target == CondensationTarget::IndividualElements &&
+        options.protection != ConnectProtection::ExactLagrangeLevel) {
+        // Preserve the established per-element protection and eligibility checks.
+        const int level = options.protection == ConnectProtection::None ? -1 : options.lagrangeLevel;
+        TPZCompMeshTools::CondenseElements(cmesh, level, options.keepMatrix);
+        return;
+    }
+    const bool groups = options.target == CondensationTarget::ElementGroups;
+    if (groups) {
+        if (cmesh->GetSolType() == ESolType::EComplex) DebugStop();
+        cmesh->ComputeNodElCon();
+    }
+    if (options.protection != ConnectProtection::None) {
+        for (int64_t ic = 0; ic < cmesh->NConnects(); ic++) {
+            TPZConnect &connect = cmesh->ConnectVec()[ic];
+            const int level = connect.LagrangeMultiplier();
+            const bool protect = options.protection == ConnectProtection::ExactLagrangeLevel
+                ? level == options.lagrangeLevel : level >= options.lagrangeLevel;
+            if (protect && (groups || connect.NElConnected() == 1)) connect.IncrementElConnected();
+        }
+    }
+    if (!groups) {
+        TPZCompMeshTools::CondenseElements(cmesh, -1, options.keepMatrix);
+        return;
+    }
+    const int64_t nel = cmesh->NElements();
+    for (int64_t el = 0; el < nel; el++) {
+        auto *group = dynamic_cast<TPZElementGroup *>(cmesh->Element(el));
+        if (group) {
+            auto *condensed = new TPZCondensedCompElT<STATE>(group);
+            condensed->SetKeepMatrix(options.keepMatrix);
+        }
+    }
 }
