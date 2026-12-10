@@ -196,10 +196,11 @@ TVar TPZMatrix<TVar>::RowTimesVector(const int row, const TPZFMatrix<TVar> &v) c
     DebugStop();
   }
 #endif
+  const TVar *vp = v.Elem();
   TVar res = 0;
   const int nc = this->Cols();
   for(int ic = 0; ic < nc; ic++){
-    res += this->GetVal(row,ic)*v.GetVal(ic,0);
+    res += this->GetVal(row,ic)*vp[ic];
   }
   return res;
 }

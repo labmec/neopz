@@ -643,11 +643,12 @@ TVar TPZFYsmpMatrix<TVar>::RowTimesVector(const int row, const TPZFMatrix<TVar> 
     DebugStop();
   }
 #endif
+  const TVar *vp = v.Elem();
   TVar res = 0;
   const auto first = fIA[row];
 	const auto last = fIA[row+1];
   for(auto ic = first; ic < last; ic++){
-    res += fA[ic] * v.GetVal(fJA[ic],0);
+    res += fA[ic] * vp[fJA[ic]];
   }
   return res;
 }
