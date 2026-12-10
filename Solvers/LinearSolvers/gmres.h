@@ -56,7 +56,7 @@ int GMRES(const TPZMatrix<TVar> &A, TPZFMatrix<TVar> &x, const TPZFMatrix<TVar> 
 	
   RTVar beta = Norm(r);
   std::cout<<"initial precond correction "<<beta<<std::endl;
-  RTVar resid = beta;
+  RTVar resid = beta / normb;
   if (resid <= tol) {
     tol = resid;
     max_iter = 0;
@@ -79,30 +79,31 @@ int GMRES(const TPZMatrix<TVar> &A, TPZFMatrix<TVar> &x, const TPZFMatrix<TVar> 
     for (; i < krylovdim && iter <= max_iter; i++, iter++) {
       A.Multiply(v[i],w1);
       M.Solve(w1,w);
+      const auto normw0 = Norm(w);   // norm before orthogonalization
       for (int k = 0; k <= i; k++) {
         const auto dotwv = Dot(w,v[k]);
         H(k, i) = dotwv;
-        w -= dotwv * v[k];
+        w.ZAXPY(-dotwv, v[k]);
       }
       const auto normw = Norm(w);
-      if(normw < ztol){
-        i++;
-        break;
+      const bool breakdown = normw < ztol * normw0;
+      H(i+1, i) = breakdown ? TVar(0) : TVar(normw);
+      if (!breakdown) {
+        w *= ((TVar)1.0 / H(i+1, i));
+        v[i+1] = w;
       }
-      H(i+1, i) = normw;
-      w *= ((TVar)1.0 / H(i+1, i));
-      v[i+1] = w;
 
       for (int k = 0; k < i; k++){
         ApplyPlaneRotation(H(k,i), H(k+1,i), cs[k], sn[k]);
       }
-      
+
       GeneratePlaneRotation(H(i,i), H(i+1,i), cs[i], sn[i], ztol);
       ApplyPlaneRotation(H(i,i), H(i+1,i), cs[i], sn[i]);
       ApplyPlaneRotation(s[i], s[i+1], cs[i], sn[i]);
 
       resid = std::abs(s[i+1])/normb;
-      if (resid < tol) {
+      if (resid < tol || breakdown) {
+        if (breakdown) { std::cout << "GMRES: happy breakdown at iter " << iter << std::endl; }
         i++;
         break;
       }
@@ -197,5 +198,5 @@ void Update(TPZFMatrix<TVar>&x, const int k, const TPZFMatrix<TVar>&H,
   }
 
   for (int j = 0; j <= k; j++)
-    x += v[j] * y[j];
+    x.ZAXPY(y[j], v[j]);
 }
