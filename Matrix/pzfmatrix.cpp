@@ -855,18 +855,41 @@ TPZFMatrix<TVar> &TPZFMatrix<TVar>::operator-=(const TPZMatrix<TVar> &aBase ) {
     return( *this );
 }
 
-#ifdef USING_LAPACK
-template <>
-void TPZFMatrix<double>::ZAXPY(const double alpha,const TPZFMatrix<double> &p) {
-    // 	//Como definir o tamanho dos vetores
-    int size  = (fRow*fCol) ;
-    cblas_daxpy(size, alpha, &p.fElem[0], 1, &fElem[0], 1);
-}
-#endif
-
 template <class TVar>
 void TPZFMatrix<TVar>::ZAXPY(const TVar alpha,const TPZFMatrix<TVar> &p) {
-    
+
+#ifdef PZDEBUG
+    if(p.Cols() != this->Cols() || p.Rows() != this->Rows()){
+        PZError << __PRETTY_FUNCTION__;
+        PZError<<"\nERROR: Incompatible arguments"<<std::endl;
+        PZError<<"This: "<<this->Rows()<<","<<this->Cols()<<std::endl;
+        PZError<<"p: "<<p.Rows()<<","<<p.Cols()<<std::endl;
+        PZError<<"alpha: "<<alpha<<std::endl;
+        DebugStop();
+        return;
+    }
+#endif
+
+#ifdef USING_LAPACK
+    const auto size = this->fRow*this->fCol;
+    if constexpr(std::is_same_v<TVar,double>){
+        cblas_daxpy(size, alpha, p.fElem, 1, fElem, 1);
+        return;
+    }
+    else if constexpr(std::is_same_v<TVar,float>){
+        cblas_saxpy(size, alpha, p.fElem, 1, fElem, 1);
+        return;
+    }
+    else if constexpr(std::is_same_v<TVar,std::complex<double>>){
+        cblas_zaxpy(size, &alpha, p.fElem, 1, fElem, 1);
+        return;
+    }
+    else if constexpr(std::is_same_v<TVar,std::complex<float>>){
+        cblas_caxpy(size, &alpha, p.fElem, 1, fElem, 1);
+        return;
+    }
+#endif
+
     TVar * pt = fElem;
     TVar * pp = p.fElem;
     TVar * ptlast = fElem + this->fRow*this->fCol;
@@ -2399,6 +2422,25 @@ TVar Dot(const TPZFMatrix<TVar> &A, const TPZFMatrix<TVar> &B,bool conj) {
     TVar result = 0.;
     if(!size) return result;
     const TVar *fpA = &A.g(0,0), *fpB = &B.g(0,0);
+    #ifdef USING_LAPACK
+    if constexpr(std::is_same_v<TVar,double>){
+        return cblas_ddot(size, fpA, 1, fpB, 1);
+    }
+    else if constexpr(std::is_same_v<TVar,float>){
+        return cblas_sdot(size, fpA, 1, fpB, 1);
+    }
+    else if constexpr(std::is_same_v<TVar,std::complex<double>>){
+        // NeoPZ convention: sum A_i * conj(B_i)  -> BLAS conjugates its FIRST argument
+        if(conj) cblas_zdotc_sub(size, fpB, 1, fpA, 1, &result);
+        else     cblas_zdotu_sub(size, fpA, 1, fpB, 1, &result);
+        return result;
+    }
+    else if constexpr(std::is_same_v<TVar,std::complex<float>>){
+        if(conj) cblas_cdotc_sub(size, fpB, 1, fpA, 1, &result);
+        else     cblas_cdotu_sub(size, fpA, 1, fpB, 1, &result);
+        return result;
+    }
+#endif
     const TVar *fpLast = fpA+size;
     const bool must_conj = conj && is_complex<TVar>::value;
     if(must_conj){
