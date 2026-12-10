@@ -320,7 +320,10 @@ template<class TVar>
 void TPZStructMatrixOMPorTBB<TVar>::MultiThread_Assemble(TPZBaseMatrix & mat, TPZBaseMatrix & rhs){
 #ifdef USING_MKL
     mkl_domain_set_num_threads(1, MKL_DOMAIN_BLAS);
-#endif    
+#endif
+#ifndef USING_TBB
+    fUsingTBB = false;
+#endif
     //mkl_set_num_threads_local(1);
     if (fShouldColor){
         if (fUsingTBB){
